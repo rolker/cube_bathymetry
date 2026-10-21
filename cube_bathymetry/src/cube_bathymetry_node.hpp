@@ -224,10 +224,25 @@ public:
     //    on `grid` (the bounded collision-avoidance view that replaces the old
     //    whole-survey publish).
     //  - base_link_frame: vessel frame used to center the CA window.
+    //  - window_frame: when set, the window is centred on THIS frame instead of
+    //    base_link_frame (same lookup earth <- frame, same fallbacks). A static
+    //    frame gives a fixed window: one node fusing several vessels' soundings
+    //    (the four-boat demo) publishes the whole area from a frame at its
+    //    centre with the radius covering it, instead of following one hull.
+    //    Empty (default) keeps the vessel-centred behaviour.
+    //  - grid_publish_interval: least time between two `grid` publishes, in
+    //    seconds of message stamp. The publish is driven by the soundings
+    //    stream: the first cloud folded in once the interval has elapsed is
+    //    the one that publishes, so a cloud is visible on `grid` at most one
+    //    interval plus one ping period after it arrives. Was a 5.0 s constant.
     max_resident_tiles_ =
       static_cast<std::size_t>(declareOnce<int64_t>("max_resident_tiles", 64));
     ca_window_radius_m_ = declareOnce<double>("ca_window_radius_m", 200.0);
     base_link_frame_ = declareOnce<std::string>("base_link_frame", "base_link");
+    window_frame_ = declareOnce<std::string>("window_frame", "");
+    grid_publish_interval_s_ = declareOnce<double>("grid_publish_interval", 5.0);
+    grid_publish_interval_s_ = usableIntervalOrDefault(
+      "grid_publish_interval", grid_publish_interval_s_, 5.0);
 
     // (The coherence WARN against the CA window runs once the sheet is built.)
 
@@ -1001,6 +1016,8 @@ private:
   std::size_t max_resident_tiles_ = 64;
   double ca_window_radius_m_ = 200.0;
   std::string base_link_frame_ = "base_link";
+  std::string window_frame_;                 // empty: the window follows base_link_frame_
+  double grid_publish_interval_s_ = 5.0;     // least seconds between `grid` publishes
 
   // Last known vessel position, cached so a brief vessel-TF gap keeps the CA
   // window bounded (reuse the last fix) instead of falling back to the full set.
@@ -1084,31 +1101,40 @@ private:
     publishDirtyTiles(map_from_earth);
   }
 
+  // The frame the `grid` window is centred on: window_frame when set (a static
+  // frame makes the window fixed), else the vessel's base_link_frame.
+  const std::string & windowCentreFrame() const
+  {
+    return window_frame_.empty() ? base_link_frame_ : window_frame_;
+  }
+
   // Collision-avoidance grid: project only the resident tiles within
-  // ca_window_radius_m of the vessel onto the existing `grid` topic (bounded
-  // extent, unchanged contract). Unknown cells in the window are NaN (lethal
-  // under the costmap's unsurveyed_is_lethal). On a vessel-TF miss, reuse the last
-  // known vessel position so the window stays bounded through brief TF gaps; only
-  // before any fix has ever been seen do we fall back to the full resident set
-  // (itself bounded by eviction) so the CA grid stays alive rather than starving.
+  // ca_window_radius_m of the window centre (the vessel, or window_frame) onto
+  // the existing `grid` topic (bounded extent, unchanged contract). Unknown cells
+  // in the window are NaN (lethal under the costmap's unsurveyed_is_lethal). On a
+  // centre-TF miss, reuse the last known centre so the window stays bounded
+  // through brief TF gaps; only before any fix has ever been seen do we fall back
+  // to the full resident set (itself bounded by eviction) so the CA grid stays
+  // alive rather than starving.
   void publishCaGrid(const Eigen::Isometry3d & map_from_earth)
   {
     std::vector<std::shared_ptr<const cube::GeoGrid>> window;
     double lat = 0.0;
     double lon = 0.0;
-    if(lookupVesselLatLon(lat, lon)) {
+    const std::string & centre_frame = windowCentreFrame();
+    if(lookupVesselLatLon(centre_frame, lat, lon)) {
       last_vessel_lat_ = lat;
       last_vessel_lon_ = lon;
       have_vessel_pos_ = true;
       window = gridsInCaWindow(lat, lon);
     } else if(have_vessel_pos_) {
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
-        "No vessel transform earth <- " << base_link_frame_ << "; reusing the last "
-        "known vessel position to keep the CA window bounded");
+        "No window-centre transform earth <- " << centre_frame << "; reusing the "
+        "last known centre to keep the CA window bounded");
       window = gridsInCaWindow(last_vessel_lat_, last_vessel_lon_);
     } else {
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
-        "No vessel transform earth <- " << base_link_frame_ << " yet; publishing "
+        "No window-centre transform earth <- " << centre_frame << " yet; publishing "
         "the full resident set as the CA grid (bounded by eviction)");
       for (const auto & g : geo_map_sheet_->grids()) {
         window.push_back(g);
@@ -2206,12 +2232,12 @@ private:
   /// the swap, outside the build's own try block.
   std::function<void()> reset_fault_injector_;
 
-  // Vessel lat/lon from earth <- base_link (translation = the ECEF position of
-  // the base_link origin).
-  bool lookupVesselLatLon(double & lat, double & lon)
+  // Lat/lon of a frame's origin from earth <- frame (translation = the ECEF
+  // position of the origin): the vessel's base_link, or the window frame.
+  bool lookupVesselLatLon(const std::string & frame, double & lat, double & lon)
   {
     geometry_msgs::msg::TransformStamped t;
-    if(!lookupAtOrLatest("earth", base_link_frame_, get_clock()->now(), t)) {
+    if(!lookupAtOrLatest("earth", frame, get_clock()->now(), t)) {
       return false;
     }
     gz4d::GeoPointECEF ecef(
@@ -2647,7 +2673,7 @@ private:
 
     if(last_grid_publish_time_.nanoseconds() == 0 ||
       rclcpp::Time(msg->header.stamp) - last_grid_publish_time_ >
-      rclcpp::Duration::from_seconds(5.0))
+      rclcpp::Duration::from_seconds(grid_publish_interval_s_))
     {
       publishBounded();
       // Evict OUTSIDE publishBounded so RAM bounding runs even when a publish-time

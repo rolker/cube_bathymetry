@@ -406,6 +406,16 @@ if(BUILD_TESTING)
   set_tests_properties(test_node_lifecycle PROPERTIES
     ENVIRONMENT "${CUBE_ISOLATED_TEST_ENV}")
 
+  # The `grid` window: window_frame (a fixed window for a multi-vessel node) and
+  # grid_publish_interval. Drives the node through its ping callback and a real
+  # `grid` subscriber, so it shares the lifecycle test's isolated DDS environment.
+  ament_add_gtest(test_grid_window test/test_grid_window.cpp TIMEOUT 120)
+  target_include_directories(test_grid_window PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test_grid_window cube_bathymetry_node_link)
+  set_tests_properties(test_grid_window PROPERTIES
+    ENVIRONMENT "${CUBE_ISOLATED_TEST_ENV}")
+
   # reset_cube_nodes.sh against a stub `ros2` on PATH (#164, #167), 21 case groups:
   # consumer ordering, refusal on a non-empty draft_dir, fail-fast, preflight,
   # flag parsing, the never-configured probe, timeouts, stderr noise,

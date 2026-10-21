@@ -70,6 +70,25 @@ distance from its map origin and `R` the earth radius: about 8 cm at 1 km, 0.3 m
 2 km and 2 m at 5 km. Fine near the first fix, wrong at long range; a consumer that
 needs better must bound `d` or model the surface.
 
+## The `grid` window (`cube_bathymetry_node`)
+
+`grid` is not the whole sheet. It is a window of resident tiles around a centre,
+projected into `map_frame` at publish time (`publishCaGrid`). The message's extent
+is the bounding box of the finite cells of the selected tiles (`geoGridsToGridMap`),
+so an empty area costs nothing and a surveyed one costs its cells (`elevation` and
+`uncertainty`, 4 bytes each per cell).
+
+| Parameter | Type / default | When read | What it does |
+|---|---|---|---|
+| `ca_window_radius_m` | double, **`200.0`** | configure | Tiles whose centre is within this of the window centre, plus one tile span of margin, are projected (ADR-0001). |
+| `base_link_frame` | string, **`base_link`** | configure | The vessel frame the window is centred on (`earth <- base_link_frame`), unless `window_frame` is set. |
+| `window_frame` | string, **empty** | configure | When set, the window is centred on this frame instead (same lookup and fallbacks: the last known centre through a TF gap, the full resident set before the first fix). A **static** frame gives a **fixed** window: one node fusing several vessels' soundings (the four-boat demo) publishes the whole area from a frame at its centre, with `ca_window_radius_m` covering it, instead of following one hull. Empty keeps the vessel-centred window. |
+| `grid_publish_interval` | double seconds, **`5.0`** (was a constant) | configure; a non-finite, non-positive, sub-millisecond or huge value falls back to the default with a WARN, and `ros2 param get` shows the value in use | Least time, in message stamps, between two `grid` publishes. The publish is driven by the soundings stream: the first cloud folded in after the interval has elapsed publishes, so a cloud is on `grid` at most one interval plus one ping period after it arrives (0.5 s plus 0.05 s at 20 Hz pings for the demo). |
+
+The coherence WARN on `max_resident_tiles` applies to the window around either
+centre: the budget must cover the tiles of radius plus one span, or a window tile
+can be evicted (only with a `draft_dir`; without one tiles stay resident).
+
 ## Starting a fresh sheet without restarting
 
 A running node can start a new live session in two ways, and
