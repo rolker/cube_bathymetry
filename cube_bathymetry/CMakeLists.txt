@@ -212,6 +212,19 @@ install(TARGETS cube_bathymetry_sonar_info_curve EXPORT export_${PROJECT_NAME}
   RUNTIME DESTINATION bin
 )
 
+# Soundings drop/lag accounting for the live node's periodic log. Own target with
+# no ROS dependency, so the gap detection, ages and rates are unit-testable
+# without a middleware.
+add_library(cube_bathymetry_ingest_stats src/ingest_stats.cpp)
+target_link_libraries(cube_bathymetry_ingest_stats
+  cube_bathymetry
+)
+install(TARGETS cube_bathymetry_ingest_stats EXPORT export_${PROJECT_NAME}
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+
 # Forward constant-gradient SSP ray tracer (#126). Own target with NO
 # dependencies beyond the standard library — shared forward model for the
 # unh_marine_autonomy#300 phase-2 inversion and marine_perception_tools#28,
@@ -257,6 +270,7 @@ target_link_libraries(cube_bathymetry_node_link INTERFACE
   cube_bathymetry_grid_projection
   cube_bathymetry_quantize_tile   # GeoGrid -> SonarVisualizationTile (#78)
   cube_bathymetry_sonar_info_curve  # SonarInfo curve delivery (#102)
+  cube_bathymetry_ingest_stats  # soundings drop/lag log
   cube_bathymetry_store_import   # geoGridToTile / loadIntoSheet + store (#21)
   marine_bathymetry_store::marine_bathymetry_store  # saveTile / load / store API
   marine_tiled_raster_store::marine_tiled_raster_store  # TileCatalogBuilder (#230)
@@ -474,6 +488,9 @@ if(BUILD_TESTING)
   # Header-only policy (#112); links the core lib for gggs::GridIndex only.
   ament_add_gtest(test_coverage_refresh test/test_coverage_refresh.cpp)
   target_link_libraries(test_coverage_refresh cube_bathymetry)
+
+  ament_add_gtest(test_ingest_stats test/test_ingest_stats.cpp)
+  target_link_libraries(test_ingest_stats cube_bathymetry_ingest_stats)
 
   ament_add_gtest(test_detections_projector test/test_detections_projector.cpp)
   target_link_libraries(test_detections_projector cube_bathymetry)
