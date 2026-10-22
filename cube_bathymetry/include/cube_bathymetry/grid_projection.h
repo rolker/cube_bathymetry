@@ -25,6 +25,7 @@
 
 #include <Eigen/Geometry>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -36,6 +37,50 @@
 
 namespace cube
 {
+
+/// @brief One tile's published values, copied out of its @ref GeoGrid.
+///
+/// The publish split (live node, `publish_thread`): taking a snapshot reads the
+/// grid and runs its median-queue flush, so it must happen on the thread that
+/// owns the sheet; projecting, building and serialising a GridMap from it needs
+/// nothing but the snapshot, so it can run anywhere. Immutable once made.
+///
+/// Sparse: only the cells the projection places (a non-NaN depth), 12 bytes
+/// each, so a held snapshot costs what the tile's coverage costs rather than the
+/// 18 MB GeoGrid::values() allocates for a full 960 x 960 tile.
+  struct TileValuesSnapshot
+  {
+    struct Cell
+    {
+    /// Position in CellAreaIterator order over @ref index (values() order).
+      std::uint32_t offset;
+      float depth;
+      float uncertainty;
+    };
+    gggs::GridIndex index;
+  /// Ascending by offset.
+    std::vector < Cell > cells;
+  };
+
+/// @brief Snapshot @p grid's values (runs GeoGrid::values(), so its flush).
+  std::shared_ptr < const TileValuesSnapshot > snapshotTile(const GeoGrid & grid);
+
+/// @brief True when the snapshot has a cell the projection would place (a
+///        non-NaN depth). A tile without one projects to an empty GridMap.
+  inline bool snapshotHasData(const TileValuesSnapshot & snapshot)
+  {
+    return !snapshot.cells.empty();
+  }
+
+/// @brief Project tile snapshots into a `map`-frame `grid_map::GridMap`. The
+///        core of @ref geoGridsToGridMap, which is exactly this over a snapshot
+///        of each grid, so the two give identical maps. Thread-safe: reads only
+///        the snapshots. nullptrs are skipped.
+  grid_map::GridMap snapshotsToGridMap(
+    const std::vector < std::shared_ptr < const TileValuesSnapshot >> &tiles,
+    const std::string & map_frame,
+    double cell_size_m,
+    const Eigen::Isometry3d & map_from_earth);
 
 /// @brief Project an explicit set of @ref GeoGrid tiles into a `map`-frame
 ///        `grid_map::GridMap` (the bounded-publish path, issue #70).
