@@ -527,8 +527,31 @@ public:
       "~/coverage_requests", rclcpp::QoS(10).reliable(),
       std::bind(&CubeBathymetry::tileRequestCallback, this, std::placeholders::_1));
 
+    // Soundings queue depth. The subscription stays BEST_EFFORT (SensorDataQoS):
+    // detections_to_pointcloud publishes best effort, and a RELIABLE reader
+    // does not match a best-effort writer at all, so "reliable" would mean no
+    // soundings rather than no drops. Best effort also never makes a sonar
+    // driver block or retransmit over a radio link. What a deeper queue buys is
+    // room for the clouds that arrive while this node's single executor thread
+    // is busy (a grid publish, an eviction save, a reset): SensorDataQoS keeps
+    // 5, which is 0.1-0.25 s of a 20-50 Hz sonar and 0.14 s of the four-boat
+    // demo's ~35 clouds/s, so any longer stall overwrote clouds silently. The
+    // default of 100 is 2-5 s of one 20-50 Hz sonar: it covers a multi-second
+    // stall for a few MB of RAM even at 1024 beams per cloud. A deeper queue does
+    // not add latency while the node keeps up; under a sustained overload it
+    // bounds how stale the cloud being folded in can be (depth / rate).
+    rcl_interfaces::msg::ParameterDescriptor queue_desc;
+    queue_desc.description =
+      "Depth of the best-effort soundings subscription queue (KEEP_LAST). "
+      "Clouds arriving while the executor is busy wait here; beyond the depth "
+      "the oldest is overwritten silently. Default 100 (2-5 s of a 20-50 Hz "
+      "sonar). Read at configure; read_only.";
+    queue_desc.read_only = true;
+    const std::int64_t queue_raw =
+      declareOnce<int64_t>("soundings_queue_depth", kDefaultSoundingsQueueDepth, queue_desc);
+    soundings_queue_depth_ = usableQueueDepthOrDefault(queue_raw);
     ping_subscription_ = create_subscription<sensor_msgs::msg::PointCloud2>("soundings",
-      rclcpp::SensorDataQoS(),
+      rclcpp::SensorDataQoS().keep_last(soundings_queue_depth_),
       std::bind(&CubeBathymetry::pingCallback, this, std::placeholders::_1));
 
     // SonarInfo curve delivery (#102): the driver declares the sensor's
@@ -771,6 +794,25 @@ private:
     return fallback;
   }
 
+  /// Soundings queue depth: default and the accepted range. The cap keeps a typo
+  /// (an extra zero or two) from reserving an unbounded history in the middleware.
+  static constexpr std::int64_t kDefaultSoundingsQueueDepth = 100;
+  static constexpr std::int64_t kMaxSoundingsQueueDepth = 10000;
+
+  /// @p value when it is a usable queue depth (1 to kMaxSoundingsQueueDepth);
+  /// otherwise warn and return the default. The parameter is read_only, so it
+  /// keeps showing the value as given; the WARN names the depth in use.
+  std::size_t usableQueueDepthOrDefault(std::int64_t value)
+  {
+    if (value >= 1 && value <= kMaxSoundingsQueueDepth) {
+      return static_cast<std::size_t>(value);
+    }
+    RCLCPP_WARN(get_logger(),
+      "soundings_queue_depth=%" PRId64 " is not in [1, %" PRId64 "]; using default %" PRId64,
+      value, kMaxSoundingsQueueDepth, kDefaultSoundingsQueueDepth);
+    return static_cast<std::size_t>(kDefaultSoundingsQueueDepth);
+  }
+
   /// Release everything on_configure and on_activate created, so nothing of the
   /// old configuration can run afterwards. Shared by on_cleanup (after its final
   /// flush has succeeded) and on_shutdown (which cannot refuse). Safe to call
@@ -875,6 +917,8 @@ private:
   // Incremental per-tile coverage stream (~/tiles, #70).
   rclcpp_lifecycle::LifecyclePublisher<grid_map_msgs::msg::GridMap>::SharedPtr tiles_publisher_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr ping_subscription_;
+  // Depth the soundings subscription was created with (soundings_queue_depth).
+  std::size_t soundings_queue_depth_ = kDefaultSoundingsQueueDepth;
 
   // SonarInfo curve delivery state (#102). All touched only from the node's
   // single-threaded executor (configure + subscription callbacks).
@@ -2103,7 +2147,8 @@ private:
   /// does not replace; AllCallbacksShareTheDefaultGroup pins what they hold.) The
   /// cost is that the prime is a whole-store disk read that BLOCKS the executor
   /// for its duration while the node is active (unlike configure): the
-  /// best-effort depth-5 ping subscription drops pings meanwhile.
+  /// best-effort ping subscription drops pings meanwhile once soundings_queue_depth
+  /// are queued.
   ///
   /// A reset also refuses when the running session primed prior-store tiles (it has
   /// the blunder gate) and the rebuild primes none: load() does not throw for a prior

@@ -21,7 +21,8 @@
 
 
 // The `grid` window of cube_bathymetry_node: `window_frame` (a fixed window for a
-// node that fuses several vessels' soundings) and `grid_publish_interval`.
+// node that fuses several vessels' soundings) and `grid_publish_interval`, plus the
+// soundings subscription's `soundings_queue_depth`.
 //
 // The node is driven through its ping callback with clouds in a static sensor
 // frame whose earth transform is published on /tf_static, and watched through a
@@ -65,6 +66,10 @@ struct CubeBathymetryTestAccess
   static const std::string & windowCentreFrame(const CubeBathymetry & n)
   {
     return n.windowCentreFrame();
+  }
+  static rclcpp::QoS soundingsQos(const CubeBathymetry & n)
+  {
+    return n.ping_subscription_->get_actual_qos();
   }
 };
 
@@ -357,3 +362,46 @@ TEST_F(GridWindow, DefaultIntervalIsFiveSeconds)
   startNode({});
   EXPECT_DOUBLE_EQ(CubeBathymetryTestAccess::gridPublishInterval(*node_), 5.0);
 }
+
+// soundings_queue_depth sets the depth of the soundings subscription (the middleware's
+// own view of it, not the parameter), and the subscription stays best effort so it
+// still matches detections_to_pointcloud's best-effort writer.
+TEST_F(GridWindow, SoundingsQueueDepthIsApplied)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("soundings_queue_depth", 200)});
+  const rclcpp::QoS qos = CubeBathymetryTestAccess::soundingsQos(*node_);
+  EXPECT_EQ(qos.depth(), 200u);
+  EXPECT_EQ(qos.history(), rclcpp::HistoryPolicy::KeepLast);
+  EXPECT_EQ(qos.reliability(), rclcpp::ReliabilityPolicy::BestEffort);
+  EXPECT_EQ(qos.durability(), rclcpp::DurabilityPolicy::Volatile);
+
+  // read_only: a runtime set is refused rather than accepted and ignored.
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("soundings_queue_depth", 5)).successful);
+}
+
+TEST_F(GridWindow, SoundingsQueueDepthDefaultsTo100)
+{
+  publishFrames();
+  startNode({});
+  EXPECT_EQ(CubeBathymetryTestAccess::soundingsQos(*node_).depth(), 100u);
+  EXPECT_EQ(node_->get_parameter("soundings_queue_depth").as_int(), 100);
+}
+
+// A depth the middleware cannot honour (or a typo with extra zeros) falls back to
+// the default rather than failing configure or reserving a huge history.
+class SoundingsQueueDepthFallback : public GridWindow,
+  public ::testing::WithParamInterface<int64_t>
+{
+};
+
+TEST_P(SoundingsQueueDepthFallback, UnusableDepthsFallBackToTheDefault)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("soundings_queue_depth", GetParam())});
+  EXPECT_EQ(CubeBathymetryTestAccess::soundingsQos(*node_).depth(), 100u);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  GridWindow, SoundingsQueueDepthFallback,
+  ::testing::Values(int64_t{0}, int64_t{-1}, int64_t{10001}, int64_t{1000000000}));

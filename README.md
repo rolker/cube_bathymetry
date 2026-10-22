@@ -89,6 +89,15 @@ The coherence WARN on `max_resident_tiles` applies to the window around either
 centre: the budget must cover the tiles of radius plus one span, or a window tile
 can be evicted (only with a `draft_dir`; without one tiles stay resident).
 
+## Soundings ingest (`cube_bathymetry_node`)
+
+| Parameter | Type / default | When read | What it does |
+|---|---|---|---|
+| `soundings_queue_depth` | int, **`100`** (was SensorDataQoS's 5) | configure; `read_only`; outside `[1, 10000]` falls back to the default with a WARN | Depth of the `soundings` subscription queue (`KEEP_LAST`, **best effort**). Clouds that arrive while the node's executor is busy wait here; once it is full the oldest is overwritten, silently. 100 is 2 to 5 s of one 20 to 50 Hz sonar. The four-boat demo (~35 clouds/s into one node) sets 200, about 5.7 s. |
+
+The subscription stays best effort on purpose: `detections_to_pointcloud` publishes best
+effort (`SensorDataQoS`), and a reliable reader does not match a best-effort writer at all.
+
 ## Starting a fresh sheet without restarting
 
 A running node can start a new live session in two ways, and
@@ -147,8 +156,8 @@ starts a new sheet and tile catalog and clears the evicted-tile markers, the dis
 queue, the refresh tracker, the saving ledger and the publish cursor. Publishers,
 subscriptions, timers and parameters are not touched. The prime is a whole-store disk read
 that **blocks the node's executor while it runs**, with the node active (a `configure` does
-not): pings that arrive meanwhile are dropped once five are queued (the subscription is
-best-effort, depth 5). That is one reason not to reset underway. Two more: a reset while
+not): pings that arrive meanwhile are dropped once `soundings_queue_depth` are queued (the
+subscription is best-effort, default depth 100). That is one reason not to reset underway. Two more: a reset while
 the node is `active` makes the next collision-avoidance `grid` window hold only the new
 session's cells, and unknown cells in the window are `NaN`, which the costmap treats as
 lethal (`unsurveyed_is_lethal`) around the vessel; and the **peak RAM** is the old sheet, plus
