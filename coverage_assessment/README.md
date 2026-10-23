@@ -124,6 +124,39 @@ nothing at reset time; the first tick that can assess publishes. If the water su
 unavailable then, the old messages stay latched on both topics until that tick succeeds,
 because a tick returns before assessing.
 
+**Grids from before the reset are ignored.** Emptying the unions is not enough on its own:
+the grids a CUBE node published before *its* reset can still be queued for this node when
+this reset runs (the subscription is reliable, depth 10, and a grid is about 5 MB, so under
+load several wait), and the executor delivers them after the service has answered. They
+brought the previous run's coverage straight back: in the demo run of 2026-10-23 08:37 the
+node held 0 cells just after the reset and 367507 ten seconds later (373602 before it),
+while the CUBE's grids after its reset held 2 fresh tiles. So the reset records the time
+on the node clock, and each source ignores a grid whose `header.stamp` is older than that
+until the first grid of that source stamped at or after it, which clears the gate: one
+publisher's grids arrive in the order they were written, so nothing built before the reset
+can follow it, and from there stamps are not looked at again (as before any reset). The
+CUBE stamps its grid with the header stamp of the latest soundings message that changed its
+sheet; that message arrived before the CUBE's reset, so a grid of the old session is older
+than this node's reset **provided the CUBE was reset first** (the order the demo and
+`reset_cube_nodes.sh` keep) and the soundings are stamped on this node's clock (the same
+host's system clock, or the same `/clock` under `use_sim_time`; the tide-age check
+`water_surface_max_age` already relies on that). The first fresh grid or two can be ignored
+too, when it carries soundings stamped before this reset (the CUBE's soundings queue); that
+costs nothing, because the CUBE sends every resident tile of its window again on every
+cycle. The ignored grids are counted (`from before a reset ignored` in the 10 s status
+line, cumulative like the other counters), logged per source (INFO; a WARN when a grid is
+stamped more than 60 s before the reset, which suggests a source on another clock, whose
+grids would be ignored until one is stamped after the reset), and the source logs `first
+grid from after the reset; N grid(s) from before the reset ignored` when its gate clears. A
+grid with a zero stamp is never ignored (it says nothing about when it was built). The gate
+also clears, with a WARN, when the node clock reads earlier than the reset (it was set back:
+a simulation restarted), since no stamp on the new timeline can be compared with the old
+one; the opposite case, a clock set back *before* the reset, is not caught, and the reset
+logs a WARN when a source's latest grid is stamped after the reset (its stamps are ahead of
+this node's clock and an old grid may pass). A reset while inactive arms the gate too (the
+grid subscriptions are not lifecycle managed, so grids are folded in while inactive). A
+`configure` builds every source from nothing, without a gate.
+
 **It refuses when the map frame has moved** since the raster georeference was captured
 (`success: false`, nothing changed), because the service keeps the georeference and so
 cannot undo the move. That state, and a node that is not configured, are recovered by the
@@ -374,7 +407,9 @@ in different (one rotated) frames, withholding for an unplaced source, a silent 
 a stale tide and a stale tide boat, a tide boat beyond the bound, a tide frame under
 `earth`, the reset by lifecycle walk and by the `~/reset` service (the union, a kept unplaced grid,
 the held-limit latch, the cumulative counters, the refusals for a moved map frame, before
-the first georeference and when unconfigured), the map frame moving after the capture, the retry of a silent
+the first georeference and when unconfigured; grids queued from before the reset ignored
+and the first fresh one used, zero and unreset stamps never judged, the gate while
+inactive and across a reconfigure, and a sim clock set back after the reset), the map frame moving after the capture, the retry of a silent
 unplaced source, the startup wait for `earth`, area arrival ordering and queue overflow, unset standards, `max_areas`, injected callback
 exceptions, incompatible QoS, the configure refusals and the read-only parameters. The
 launch file has its own `launch_testing` test (`test_launch_lifecycle.py`, own

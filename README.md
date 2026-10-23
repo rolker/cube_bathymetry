@@ -243,7 +243,10 @@ it refuses when the map frame has moved: that state needs the lifecycle walk, wh
 the georeference again, and the script falls back to the walk for that consumer. An inactive node
 publishes the emptied result when it is next activated, which the script does right after
 the reset. A node whose areas are not yet projected publishes nothing at reset time; until its
-first tick that can assess, the old messages stay latched.
+first tick that can assess, the old messages stay latched. A grid stamped before the reset
+(one the CUBE published before its own reset, still queued for the assessor) is ignored
+until the source sends one stamped after it, so the assessor must be reset **after** the
+CUBE nodes; see `coverage_assessment/README.md`, *Starting a fresh assessment between runs*.
 
 ### The script
 
