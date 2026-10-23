@@ -6,7 +6,10 @@ under [unh_marine_autonomy#403](https://github.com/rolker/unh_marine_autonomy/is
 and was built for the Ocean Discovery Day scoreboard; the message family
 (`SurveyArea`, `SurveyStandard`, `CoverageAssessment`, `CoverageContribution`) is in
 `marine_interfaces` and its comments are the contract. Where this text and a message
-comment differ, the message wins.
+comment differ, the message wins, with one exception, pending a change to those comments:
+the coverage rule (see *Rasterising and judging*). The messages still say a source covers
+a cell when it has a finite depth >= 0; this node counts any finite elevation, so seafloor
+that dries at low tide stays covered (decided 2026-10-23).
 
 The node is generic by name: it reads any `grid_map_msgs/GridMap` that carries an
 `elevation` and an `uncertainty` layer, not only CUBE's. It is a lifecycle node,
@@ -254,6 +257,12 @@ The depth of a cell is `h_surface - elevation`, metres, positive down (the sign 
 checked against the chart grid in the simulation: depths came out positive and within
 about 0.2 m median of it).
 
+Coverage does not depend on the surface: any finite elevation covers. The surface sets
+the depth the **standard** is judged at, and the above-surface count below. A pass that
+cannot trust the surface therefore still publishes nothing, rather than coverage without
+the standard: `CoverageAssessment` has no way to say "standard not judged", and a zero
+`area_meeting_standard` would read as "surveyed, but not to standard".
+
 **Which boat's tide.** One, named by `water_surface_frame`, applied to every source. That
 is an assumption, valid over an area of a few kilometres in one body of water. Its
 consequences:
@@ -302,14 +311,22 @@ its geodetic area. A polygon smaller than a cell is valid and has `area_total` 0
 
 The judging rules are those of the message comments:
 
-- a source **covers** a cell when it has a finite depth >= 0 there (a cell above the
-  surface has no survey depth; uncertainty is not needed for coverage); the cell is
-  covered when any source covers it;
-- to judge the standard only sources with a finite depth >= 0 **and** a finite
+- a source **covers** a cell when it has a finite elevation there, whatever the sign
+  of the depth against the current surface: seafloor that dries at low tide is surveyed
+  seafloor, so a cell surveyed at high water stays covered when the tide falls (decided
+  2026-10-23; until then a cell needed a depth >= 0, and about 0.5 percentage points of
+  the demo area dropped out at each low water). Uncertainty is not needed for coverage;
+  the cell is covered when any source covers it;
+- the standard is judged at `max(depth, 0)`: a cell above the surface (a drying height)
+  gets the allowance at depth 0, which is `a`, the smallest the standard allows anywhere.
+  That fails closed, and it agrees with IHO S-44 (Edition 6.1.0, 3.2.2): in a drying zone
+  that is navigable at high tide the uncertainty "must not exceed" that specified for the
+  submerged area outside it;
+- to judge the standard only sources with a finite elevation **and** a finite
   uncertainty >= 0 compete; the one with the smallest uncertainty supplies the depth, ties
-  going to the shallower depth (fail closed, since `allowed(depth)` grows with depth);
-  the cell meets when `u <= sqrt(a^2 + (b*depth)^2)`. A covered cell where nothing
-  competes does not meet;
+  going to the shallower judged depth (fail closed, since `allowed(depth)` grows with
+  depth); the cell meets when `u <= sqrt(a^2 + (b*depth)^2)`. A covered cell where
+  nothing competes does not meet;
 - a standard that is **not set** (`a = b = 0`, or `a` or `b` NaN, negative or infinite)
   is checked first and nothing meets it, whatever the uncertainty. Such an area is
   accepted, scored for coverage, and published with `area_meeting_standard` 0, as
@@ -327,10 +344,14 @@ the order of `grid_topics` in every message. `SurveyArea.priority` is not used.
 
 ### Negative depths are never hidden
 
-A cell whose depth is negative (the seabed "above" the surface) is not covered. Each
-assessment counts the cells with depth below -1 m inside the areas and logs a throttled
-WARN with the count and the surface height used, so a wrong sign, datum or stale tide
-cannot pose as a plausible verdict. The count is in the status line.
+A cell whose depth is negative (the seabed "above" the surface) is covered and judged at
+depth 0 (above). Each assessment counts the cells with depth below -1 m inside the areas
+and logs a throttled WARN with the count and the surface height used, so a wrong sign,
+datum or stale tide cannot pose as a plausible verdict. The count is in the status line.
+Drying ground at low water raises the count too, so read it against the tide: a count
+that stays well above zero at high water, or that covers most of an area, points at the
+sign, datum or tide. Since such cells now count as covered, this WARN is the only signal
+of those faults left; before 2026-10-23 they also showed as missing coverage.
 
 ### When it assesses
 
@@ -399,7 +420,8 @@ above-surface count and the number of caught callback exceptions. The same count
 `colcon test --packages-select coverage_assessment` (build `cube_bathymetry` first; the
 package has a `test_depend` on it so `colcon build --packages-up-to coverage_assessment`
 does). The core has gtest suites for the polygon fill, the accumulator, the assessor and
-registry, and the coverage raster. The wrapper has `test_frame_chain` (the polygon
+registry (including cells that dry as the tide falls and their depth-0 judgement), and
+the coverage raster. The wrapper has `test_frame_chain` (the polygon
 projection against `cube::geoGridsToGridMap`) and `test_coverage_assessment_node`, which
 runs the real node over a static TF broadcaster and synthetic grids on its own
 `ROS_DOMAIN_ID` (86) with localhost-only discovery and checks exact numbers, two sources
