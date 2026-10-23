@@ -38,7 +38,7 @@ namespace coverage_assessment
   {
     // not in the polygon
     kOutside = 0,
-    // in the polygon, no source has a finite depth >= 0 there
+    // in the polygon, no source has a finite elevation there
     kNotCovered = 1,
     // covered, does not meet the standard
     kBelowStandard = 2,
@@ -67,9 +67,9 @@ namespace coverage_assessment
 
   /// Cells of the area where some source has a depth below -kNegativeDepthMargin
   /// (the seabed "above" the water surface by more than the margin). They are
-  /// not covered (a cell above the surface has no survey depth), but a count
-  /// well above zero means a wrong sign, datum or stale tide, so the wrapper
-  /// logs it rather than let it pose as a plausible verdict.
+  /// covered and judged at depth 0 (drying ground is surveyed seabed), but a
+  /// count well above zero can also mean a wrong sign, datum or stale tide, so
+  /// the wrapper logs it rather than let it pose as a plausible verdict.
     std::size_t cells_above_surface = 0;
 
   /// The area's mask and one CellVerdict per mask cell (row-major, as the mask).
@@ -87,11 +87,15 @@ namespace coverage_assessment
 /// Rules, exactly those of marine_interfaces/CoverageAssessment and
 /// CoverageContribution:
 ///  - depth = h_surface - elevation, metres, positive down;
-///  - a source COVERS a cell when its depth there is finite and >= 0
-///    (uncertainty is not needed); the cell is covered when any source covers it;
-///  - only sources with a finite depth >= 0 AND a finite uncertainty >= 0
+///  - a source COVERS a cell when its elevation there is finite, whatever the
+///    sign of the depth: a cell above the current surface (drying at low tide)
+///    is still surveyed seabed (uncertainty is not needed); the cell is covered
+///    when any source covers it;
+///  - the standard is judged at max(depth, 0): a cell above the surface gets
+///    the allowance at depth 0, which is a, the strictest (fail closed);
+///  - only sources with a finite elevation AND a finite uncertainty >= 0
 ///    COMPETE for the standard; the one with the smallest uncertainty supplies
-///    the depth, ties going to the shallower depth (fail closed, since
+///    the depth, ties going to the shallower (judged) depth (fail closed, since
 ///    allowed(depth) grows with depth); the cell meets when that uncertainty is
 ///    <= standard.allowed(depth); a covered cell where no source competes does
 ///    not meet;

@@ -1594,8 +1594,9 @@ private:
     if (above_surface > 0) {
       COVERAGE_LOG_THROTTLED(WARN,
         "%zu cell(s) have a depth below -%g m (the seabed above the water surface) with the "
-        "surface at %.3f m ellipsoid height; they are not counted as covered. A wrong sign, "
-        "datum or a stale tide looks like this.", above_surface, kNegativeDepthMargin, h_surface);
+        "surface at %.3f m ellipsoid height; they count as covered and are judged at depth 0. "
+        "Drying ground at low tide looks like this, and so does a wrong sign, datum or a "
+        "stale tide.", above_surface, kNegativeDepthMargin, h_surface);
     }
 
     const CoverageGridResult grid =
