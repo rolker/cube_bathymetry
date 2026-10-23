@@ -124,7 +124,9 @@ if(BUILD_TESTING)
     TIMEOUT 300)
   target_include_directories(test_coverage_assessment_node PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(test_coverage_assessment_node coverage_assessment_node_link)
+  find_package(rosgraph_msgs REQUIRED)  # /clock, for the reset gate under use_sim_time
+  target_link_libraries(test_coverage_assessment_node coverage_assessment_node_link
+    ${rosgraph_msgs_TARGETS})
   set_tests_properties(test_coverage_assessment_node PROPERTIES
     ENVIRONMENT "${COVERAGE_ISOLATED_TEST_ENV}")
 

@@ -61,6 +61,7 @@
 #include "marine_interfaces/msg/coverage_assessment.hpp"
 #include "marine_interfaces/msg/survey_area.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rosgraph_msgs/msg/clock.hpp"
 #include "rcutils/logging.h"
 #include "std_srvs/srv/trigger.hpp"
 #include "tf2_eigen/tf2_eigen.hpp"
@@ -98,10 +99,11 @@ void captureHandler(
   char buffer[4096];
   vsnprintf(buffer, sizeof(buffer), format, copy);
   va_end(copy);
-  // WARN and above, plus the periodic "Assessments:" status line and the
-  // georeference capture (INFO).
+  // WARN and above, plus the periodic "Assessments:" and "Holding" status lines
+  // and the georeference capture (INFO).
   const std::string text(buffer);
   const bool status_line = text.rfind("Assessments:", 0) == 0 ||
+    text.rfind("Holding ", 0) == 0 ||
     text.rfind("Raster georeference captured", 0) == 0;
   if ((severity >= RCUTILS_LOG_SEVERITY_WARN || status_line) &&
     std::string(name).find("coverage_assessment") != std::string::npos)
@@ -2185,6 +2187,220 @@ TEST_F(NodeTest, ResetDropsAKeptUnplacedGridSoItsCellsDoNotReturn)
   EXPECT_EQ(h.latest_.at("area1").sources[1].source, "C");
   EXPECT_DOUBLE_EQ(h.latest_.at("area1").sources[1].area_covered, 0.0)
     << "the kept grid of the old session came back";
+}
+
+// ---- the reset gate: grids from before a reset ------------------------------
+
+// `msg` with header.stamp set, as the CUBE stamps its grid.
+grid_map_msgs::msg::GridMap stamped(grid_map_msgs::msg::GridMap msg, const rclcpp::Time & t)
+{
+  msg.header.stamp = t;
+  return msg;
+}
+
+// What the gate relies on: the CUBE stamps its grid with GridMap::setTimestamp
+// (runGridPublishJob), and the converter carries that to header.stamp, the only
+// stamp a grid_map_msgs/GridMap has.
+TEST(GridStampContract, SetTimestampBecomesTheHeaderStamp)
+{
+  grid_map::GridMap g({"elevation"});
+  g.setGeometry(grid_map::Length(4.0, 4.0), 1.0, grid_map::Position(0.0, 0.0));
+  g.setTimestamp(1792760538952507477LL);
+  const auto msg = grid_map::GridMapRosConverter::toMessage(g);
+  EXPECT_EQ(rclcpp::Time(msg->header.stamp).nanoseconds(), 1792760538952507477LL);
+}
+
+// The race of the 2026-10-23 demo: grids the source published before its own reset
+// are still queued when this node's reset runs, and the executor delivers them
+// after it. They must not bring the old session's cells back. The reset handler is
+// called directly, with the grids already published and not yet taken, so they are
+// delivered after it exactly as on the executor. The first grid stamped after the
+// reset is used and clears the gate; from there stamps are not looked at again.
+TEST_F(NodeTest, GridsQueuedFromBeforeTheResetAreIgnoredAndTheNextFreshOneIsUsed)
+{
+  Harness::Options opt;
+  opt.sources = {"A"};
+  Harness h(opt);
+  h.publishCommonTf();
+  h.publishSourceFrame("a/map", 0.0, 0.0, 0.0);
+  ASSERT_EQ(h.node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(h.node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  h.publishArea(makeArea("area1", {0, 0, 10, 10}, 0.5, 0.0, 1));
+  const auto forty = makeGrid("a/map", {0, 0, 10, 4}, 1.0, flat(12.0f, 0.25f));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {
+        return h.latest_.count("area1") && h.latest_.at("area1").area_covered == 40.0;
+      }, 20.0, [&]() {h.publishGrid("A", stamped(forty, h.io_->now()));}));
+  h.spinFor(0.3);
+  ASSERT_EQ(h.node_->stats().grids_before_reset, 0u) << "no reset yet: nothing is gated";
+
+  // The old session's latest grids, stamped before the reset, queued for the node.
+  const auto whole = makeGrid("a/map", {0, 0, 10, 10}, 1.0, flat(12.0f, 0.25f));
+  const rclcpp::Time before_reset = h.io_->now();
+  for (int i = 0; i < 3; ++i) {
+    h.publishGrid("A", stamped(whole, before_reset));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const auto [ok, message] = CoverageAssessmentTestAccess::callResetHandler(*h.node_);
+  ASSERT_TRUE(ok) << message;
+  EXPECT_NE(message.find("a grid stamped before the reset is ignored"), std::string::npos)
+    << message;
+  ASSERT_EQ(h.node_->heldCellCount(), 0u);
+
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_before_reset >= 3u;}, 10.0));
+  h.spinFor(0.5);
+  EXPECT_EQ(h.node_->heldCellCount(), 0u) << "a grid from before the reset was folded in";
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.latest_.at("area1").area_covered == 0.0;}, 10.0));
+  h.spinFor(0.5);
+  EXPECT_DOUBLE_EQ(h.latest_.at("area1").area_covered, 0.0)
+    << "the old session's coverage came back";
+  const uint64_t ignored = h.node_->stats().grids_before_reset;
+  const uint64_t placed = h.node_->stats().grids_placed;
+
+  // A grid built after the reset is used, and only it: 50, not the old 40 or 100.
+  const auto fifty = makeGrid("a/map", {0, 0, 10, 5}, 1.0, flat(12.0f, 0.25f));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.latest_.at("area1").area_covered == 50.0;}, 20.0,
+      [&]() {h.publishGrid("A", stamped(fifty, h.io_->now()));}));
+  EXPECT_GT(h.node_->stats().grids_placed, placed);
+  EXPECT_EQ(h.node_->stats().grids_before_reset, ignored)
+    << "a grid stamped after the reset was counted as one from before it";
+
+  // The gate has cleared: one publisher's grids arrive in order, so nothing built
+  // before the reset can follow a fresh one, and stamps are not looked at again.
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.latest_.at("area1").area_covered == 100.0;}, 20.0,
+      [&]() {h.publishGrid("A", stamped(whole, before_reset));}));
+  EXPECT_EQ(h.node_->stats().grids_before_reset, ignored);
+
+  // The count is in the 10 s status line.
+  const std::string needle = std::to_string(ignored) + " from before a reset ignored";
+  EXPECT_TRUE(h.spinUntil([&]() {return countLog(needle) >= 1;}, 20.0)) << needle;
+}
+
+// Without a reset nothing about the stamps changes: an old stamp and a zero stamp
+// are folded in as always. After a reset a zero stamp still is (it says nothing
+// about when the grid was built, and the gate cannot judge it).
+TEST_F(NodeTest, WithoutAResetStampsAreNotJudgedAndAZeroStampIsNeverGated)
+{
+  Harness::Options opt;
+  opt.sources = {"A"};
+  Harness h(opt);
+  h.publishCommonTf();
+  h.publishSourceFrame("a/map", 0.0, 0.0, 0.0);
+  ASSERT_EQ(h.node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(h.node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  h.publishArea(makeArea("area1", {0, 0, 10, 10}, 0.5, 0.0, 1));
+  // Stamped an hour ago: a source on another clock, or a bag.
+  const auto old = stamped(
+    makeGrid("a/map", {0, 0, 10, 4}, 1.0, flat(12.0f, 0.25f)),
+    h.io_->now() - rclcpp::Duration::from_seconds(3600.0));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {
+        return h.latest_.count("area1") && h.latest_.at("area1").area_covered == 40.0;
+      }, 20.0, [&]() {h.publishGrid("A", old);}));
+  const auto zero = makeGrid("a/map", {0, 0, 10, 6}, 1.0, flat(12.0f, 0.25f));
+  ASSERT_EQ(rclcpp::Time(zero.header.stamp).nanoseconds(), 0);
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.latest_.at("area1").area_covered == 60.0;}, 20.0,
+      [&]() {h.publishGrid("A", zero);}));
+  EXPECT_EQ(h.node_->stats().grids_before_reset, 0u);
+
+  const auto [ok, message] = h.callReset();
+  ASSERT_TRUE(ok) << message;
+  const auto seventy = makeGrid("a/map", {0, 0, 10, 7}, 1.0, flat(12.0f, 0.25f));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.latest_.at("area1").area_covered == 70.0;}, 20.0,
+      [&]() {h.publishGrid("A", seventy);}));
+  EXPECT_EQ(h.node_->stats().grids_before_reset, 0u);
+}
+
+// A reset while inactive arms the gate too (the grid subscriptions are not lifecycle
+// managed: grids are folded in while inactive). A reconfigure builds the node from
+// nothing, the gate included, and takes every grid as a fresh node does.
+TEST_F(NodeTest, AResetWhileInactiveGatesAndAReconfigureClearsTheGate)
+{
+  Harness::Options opt;
+  opt.sources = {"A"};
+  Harness h(opt);
+  h.publishCommonTf();
+  h.publishSourceFrame("a/map", 0.0, 0.0, 0.0);
+  ASSERT_EQ(h.node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  const auto grid = makeGrid("a/map", {0, 0, 10, 4}, 1.0, flat(12.0f, 0.25f));
+  // The georeference is captured by the first tick, so the node is activated once.
+  ASSERT_EQ(h.node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  const auto old = stamped(grid, h.io_->now() - rclcpp::Duration::from_seconds(5.0));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->heldCellCount() > 0;}, 20.0, [&]() {h.publishGrid("A", old);}));
+  ASSERT_EQ(h.node_->deactivate().id(), State::PRIMARY_STATE_INACTIVE);
+
+  const auto [ok, message] = h.callReset();
+  ASSERT_TRUE(ok) << message;
+  EXPECT_NE(message.find("inactive"), std::string::npos) << message;
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_before_reset >= 2u;}, 10.0,
+      [&]() {h.publishGrid("A", old);}));
+  EXPECT_EQ(h.node_->heldCellCount(), 0u) << "an inactive node folded in an old grid";
+
+  ASSERT_EQ(h.node_->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
+  ASSERT_EQ(h.node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(h.node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  EXPECT_EQ(h.node_->stats().grids_before_reset, 0u) << "the counters restart at configure";
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->heldCellCount() > 0;}, 20.0, [&]() {h.publishGrid("A", old);}))
+    << "the gate survived a reconfigure";
+  EXPECT_EQ(h.node_->stats().grids_before_reset, 0u);
+}
+
+// Under use_sim_time a simulation restart sets the clock back. Every stamp on the
+// new timeline is then older than a reset made on the old one, so the gate would
+// ignore the source for ever: when the node clock reads earlier than the gate, the
+// gate is cleared with a WARN and the grids are used.
+TEST_F(NodeTest, TheGateClearsWhenTheSimClockIsSetBack)
+{
+  Harness::Options opt;
+  opt.sources = {"A"};
+  opt.use_sim_time = true;
+  Harness h(opt);
+  auto clock_pub = h.io_->create_publisher<rosgraph_msgs::msg::Clock>("/clock", 10);
+  auto set_clock = [&](double seconds) {
+      rosgraph_msgs::msg::Clock c;
+      c.clock = rclcpp::Time(static_cast<int64_t>(seconds * 1.0e9));
+      clock_pub->publish(c);
+    };
+  auto sim = [](double seconds) {
+      return rclcpp::Time(static_cast<int64_t>(seconds * 1.0e9), RCL_ROS_TIME);
+    };
+  h.publishCommonTf();
+  h.publishSourceFrame("a/map", 0.0, 0.0, 0.0);
+  ASSERT_EQ(h.node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(h.node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->now().seconds() >= 999.0;}, 10.0, [&]() {set_clock(1000.0);}));
+  const auto grid = makeGrid("a/map", {0, 0, 10, 4}, 1.0, flat(12.0f, 0.25f));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->heldCellCount() > 0;}, 20.0,
+      [&]() {h.publishGrid("A", stamped(grid, sim(999.0)));}));
+
+  const auto [ok, message] = h.callReset();
+  ASSERT_TRUE(ok) << message;
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_before_reset >= 1u;}, 10.0,
+      [&]() {h.publishGrid("A", stamped(grid, sim(999.5)));}));
+  ASSERT_EQ(h.node_->heldCellCount(), 0u);
+
+  // The simulation restarts: the clock reads 10 s, the grids are stamped on it.
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->now().seconds() < 100.0;}, 10.0, [&]() {set_clock(10.0);}));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->heldCellCount() > 0;}, 20.0,
+      [&]() {
+        set_clock(10.0);
+        h.publishGrid("A", stamped(grid, sim(10.0)));
+      })) << "the gate kept ignoring the source after the clock was set back";
+  EXPECT_GE(countLog("reads earlier than the reset"), 1u);
 }
 
 // Past max_held_cells the node withholds, fail closed, "until reset". The reset
