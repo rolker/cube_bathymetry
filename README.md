@@ -111,6 +111,20 @@ check that line in a vessel's launch log.
 The subscription stays best effort on purpose: `detections_to_pointcloud` publishes best
 effort (`SensorDataQoS`), and a reliable reader does not match a best-effort writer at all.
 
+**A cloud older than the transform history is dropped, not misplaced.** Each cloud is
+placed with `earth <- frame` at its own stamp; when that lookup extrapolates, the node
+uses the latest transform instead (a pose source slower than the sonar, #36). That
+fallback is kept for a stamp newer than the latest transform, and for one less than the
+tf buffer's length (tf2's default, 10 s) older than it, which is the start-up case where
+the pose source began after the cloud. A cloud stamped **at least the buffer's length
+before** the latest transform waited so long (a deep queue behind a long stall) that its
+pose has been pruned from the buffer; the latest pose would put it where the vessel is
+now, with today's heading and attitude, and those soundings would stay in the sheet, the
+draft store and `grid` until a reset. Such a cloud is **dropped and counted**: a WARN,
+throttled to one per 5 s, names how far behind the cloud was, the buffer's length and the
+number dropped since the node started. A chain of static transforms never extrapolates,
+so it is never dropped. Seeing this WARN means the node is not keeping up with the stream.
+
 ## Starting a fresh sheet without restarting
 
 A running node can start a new live session in two ways, and

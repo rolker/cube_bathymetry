@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <cstdint>
 #include <ctime>
 #include <deque>
 #include <filesystem>
@@ -1153,6 +1154,10 @@ private:
   double capture_spacing_scale_ = 0.71;
   int grid_cell_count_ = 25;
   rclcpp::Time last_grid_publish_time_;
+  // Soundings clouds pingCallback dropped because their stamp is older than the
+  // tf buffer's history (lookupForPing). Counted over the node's life; the
+  // throttled WARN carries the running total.
+  std::uint64_t pings_dropped_older_than_tf_history_ = 0;
 
   // Last good map<-earth transform, cached so a publish-time TF miss reuses the
   // last alignment rather than starving the collision-avoidance grid (#21).
@@ -2970,7 +2975,9 @@ private:
   // ping rate (#36), so an exact-stamp lookup routinely extrapolates. Platform
   // pose varies slowly relative to a ping interval, so the latest transform is
   // an acceptable placement -- far better than dropping the ping and silently
-  // emptying the grid. Mirrors detections_to_pointcloud (PR #33).
+  // emptying the grid. Mirrors detections_to_pointcloud (PR #33). Soundings
+  // clouds go through lookupForPing instead, which keeps this rule but drops a
+  // cloud whose pose has aged out of the buffer.
   bool lookupAtOrLatest(
     const std::string & target, const std::string & source,
     const rclcpp::Time & stamp, geometry_msgs::msg::TransformStamped & out)
@@ -2990,6 +2997,64 @@ private:
     }
   }
 
+  /// Outcome of the soundings path's transform lookup (lookupForPing).
+  enum class PingTransform
+  {
+    kFound,             ///< `out` holds the transform to place the cloud with
+    kOlderThanHistory,  ///< the cloud's pose has aged out of the tf buffer: drop it
+    kNone,              ///< no transform earth <- frame at all
+  };
+
+  /// earth <- @p source for a soundings cloud stamped @p stamp: lookupAtOrLatest's
+  /// rule (the exact stamp, else the latest transform), EXCEPT for a cloud whose
+  /// pose has already aged out of the buffer's history. Placing such a cloud with
+  /// the latest transform would put it where the vessel is NOW, with today's
+  /// heading, roll and pitch, and those wrong soundings would stay in the CUBE
+  /// hypotheses, the draft store and the `grid` window until a reset. A cloud
+  /// waits that long only when the node falls behind the stream (a long stall
+  /// with a deep soundings_queue_depth), so it is dropped and counted instead.
+  ///
+  /// Which side of the history the stamp is on is read from the buffer, not from
+  /// the exception text: after an extrapolation failure, the lookup at
+  /// TimePointZero returns the chain's latest common time. When the stamp is at
+  /// least the buffer's cache length (tf2's default 10 s) BEFORE that time, every
+  /// dynamic segment has pruned its samples from before the stamp (TimeCache
+  /// keeps newest - cache_length onwards): the pose existed and is gone. A stamp
+  /// newer than the latest time (a pose source slower than the sonar, start-up)
+  /// and a stamp less than one cache length older (the pose source started after
+  /// the cloud: the buffer is still short) keep the latest-transform fallback, as
+  /// before. A static-only chain never fails at any stamp, so it is never
+  /// dropped. @p behind_s is set to how far the stamp is before the latest
+  /// transform when the fallback was needed (negative: after it).
+  PingTransform lookupForPing(
+    const std::string & source, const rclcpp::Time & stamp,
+    geometry_msgs::msg::TransformStamped & out, double & behind_s)
+  {
+    behind_s = 0.0;
+    try {
+      out = tf_buffer_->lookupTransform("earth", source, stamp);
+      return PingTransform::kFound;
+    } catch (const tf2::ExtrapolationException &) {
+      // Outside the buffered window: decide below which side.
+    } catch (const tf2::TransformException &) {
+      return PingTransform::kNone;
+    }
+    try {
+      out = tf_buffer_->lookupTransform("earth", source, tf2::TimePointZero);
+    } catch (const tf2::TransformException &) {
+      return PingTransform::kNone;
+    }
+    const std::int64_t behind_ns =
+      rclcpp::Time(out.header.stamp).nanoseconds() - stamp.nanoseconds();
+    const std::int64_t history_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(tf_buffer_->getCacheLength()).count();
+    behind_s = static_cast<double>(behind_ns) * 1e-9;
+    if (behind_ns >= history_ns) {
+      return PingTransform::kOlderThanHistory;
+    }
+    return PingTransform::kFound;
+  }
+
   void pingCallback(const sensor_msgs::msg::PointCloud2::UniquePtr & msg)
   {
     if (get_current_state().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
@@ -3001,12 +3066,25 @@ private:
     // mirroring bag_to_geotiff.cpp:553-559. The published grid_map stays in
     // map_frame_ -- publishGrid() projects the GeoMapSheet back at publish time.
     geometry_msgs::msg::TransformStamped transform;
-    if(!lookupAtOrLatest("earth", msg->header.frame_id,
-        rclcpp::Time(msg->header.stamp), transform))
-    {
+    double behind_s = 0.0;
+    const PingTransform found = lookupForPing(
+      msg->header.frame_id, rclcpp::Time(msg->header.stamp), transform, behind_s);
+    if (found == PingTransform::kNone) {
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
         "No transform earth <- " << msg->header.frame_id <<
         " (at ping time or latest); dropping ping -- grid will not update");
+      return;
+    }
+    if (found == PingTransform::kOlderThanHistory) {
+      ++pings_dropped_older_than_tf_history_;
+      const double history_s = std::chrono::duration<double>(
+        tf_buffer_->getCacheLength()).count();
+      RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+        "Dropping a soundings cloud in " << msg->header.frame_id << " stamped " <<
+        behind_s << " s before the latest transform earth <- " << msg->header.frame_id <<
+        ": the tf buffer keeps " << history_s << " s, so its pose is gone and the "
+        "latest one would misplace it (" << pings_dropped_older_than_tf_history_ <<
+        " dropped so far). The node is falling behind the soundings stream.");
       return;
     }
 

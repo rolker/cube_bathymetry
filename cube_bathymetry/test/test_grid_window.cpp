@@ -35,6 +35,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
@@ -70,6 +71,16 @@ struct CubeBathymetryTestAccess
   static rclcpp::QoS soundingsQos(const CubeBathymetry & n)
   {
     return n.ping_subscription_->get_actual_qos();
+  }
+  // Put a (dynamic) transform straight into the node's tf buffer, as its
+  // listener would, without DDS timing.
+  static void addTransform(CubeBathymetry & n, const geometry_msgs::msg::TransformStamped & t)
+  {
+    n.tf_buffer_->setTransform(t, "test_grid_window", false);
+  }
+  static std::uint64_t pingsDroppedOlderThanTfHistory(const CubeBathymetry & n)
+  {
+    return n.pings_dropped_older_than_tf_history_;
   }
 };
 
@@ -245,6 +256,35 @@ public:
     }
   }
 
+  // A dynamic earth -> frame at (kLat, lon), one sample per second from first_s to
+  // last_s, put into the node's tf buffer. tf2's default 10 s cache prunes every
+  // sample more than 10 s before the newest one.
+  void feedDynamicPose(const std::string & frame, double lon, double first_s, double last_s)
+  {
+    for (double t = first_s; t <= last_s + 1e-6; t += 1.0) {
+      auto tf = frameAt(frame, kLat, lon);
+      tf.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), RCL_SYSTEM_TIME);
+      CubeBathymetryTestAccess::addTransform(*node_, tf);
+    }
+  }
+
+  // Deliver a cloud through the ping callback without waiting for a grid.
+  void deliver(const std::string & frame, double lon, double stamp_s)
+  {
+    auto cloud = patchCloud(frame, kLat, lon, stamp_s);
+    CubeBathymetryTestAccess::deliverPing(*node_, cloud);
+  }
+
+  std::size_t residentTiles() const
+  {
+    return node_->sheet()->grids().size();
+  }
+
+  std::uint64_t droppedOld() const
+  {
+    return CubeBathymetryTestAccess::pingsDroppedOlderThanTfHistory(*node_);
+  }
+
   // Centre of the latest grid, in the map frame.
   void latestPosition(double & x, double & y) const
   {
@@ -405,3 +445,51 @@ TEST_P(SoundingsQueueDepthFallback, UnusableDepthsFallBackToTheDefault)
 INSTANTIATE_TEST_SUITE_P(
   GridWindow, SoundingsQueueDepthFallback,
   ::testing::Values(int64_t{0}, int64_t{-1}, int64_t{10001}, int64_t{1000000000}));
+
+// The stale-cloud guard: a cloud whose pose has aged out of the tf buffer is
+// dropped and counted, never placed with the latest transform; a cloud inside the
+// history is folded in as before.
+TEST_F(GridWindow, CloudOlderThanTfHistoryIsDroppedAndCounted)
+{
+  publishFrames();
+  startNode({});
+  feedDynamicPose("dyn_vessel", kLonA, 1000.0, 1020.0);  // the buffer keeps 1010 to 1020
+
+  deliver("dyn_vessel", kLonA, 1005.0);  // 15 s before the latest transform: pose pruned
+  EXPECT_EQ(droppedOld(), 1u);
+  EXPECT_EQ(residentTiles(), 0u) << "a cloud older than the tf history must not be ingested";
+
+  deliver("dyn_vessel", kLonA, 1015.5);  // inside the history: interpolated, as before
+  EXPECT_EQ(droppedOld(), 1u);
+  EXPECT_GT(residentTiles(), 0u) << "a cloud inside the tf history is ingested";
+}
+
+// The latest-transform fallback stays for the two ordinary extrapolations: a stamp
+// newer than the newest pose (a pose source slower than the sonar) and, at start-up,
+// a stamp before the first pose but by less than the buffer's length.
+TEST_F(GridWindow, NewerAndStartUpCloudsKeepTheLatestTransformFallback)
+{
+  publishFrames();
+  startNode({});
+  feedDynamicPose("dyn_a", kLonA, 1000.0, 1002.0);  // a short, young buffer
+  feedDynamicPose("dyn_b", kLonB, 1000.0, 1002.0);
+
+  deliver("dyn_a", kLonA, 999.0);   // 3 s before the latest pose, before the first one
+  const std::size_t after_startup = residentTiles();
+  EXPECT_GT(after_startup, 0u) << "a start-up cloud keeps the latest-transform fallback";
+
+  deliver("dyn_b", kLonB, 1005.0);  // 3 s after the newest pose
+  EXPECT_GT(residentTiles(), after_startup) << "a newer cloud keeps the latest-transform fallback";
+  EXPECT_EQ(droppedOld(), 0u);
+}
+
+// A chain of static transforms never extrapolates, so an old stamp is never dropped
+// (every other test here stamps its clouds in 1970 against static frames).
+TEST_F(GridWindow, StaticChainIsNeverDroppedAsOld)
+{
+  publishFrames();
+  startNode({});
+  deliver("sensor_a", kLonA, 10.0);
+  EXPECT_GT(residentTiles(), 0u);
+  EXPECT_EQ(droppedOld(), 0u);
+}
