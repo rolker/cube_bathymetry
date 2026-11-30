@@ -133,3 +133,13 @@ The plan is ready. The trial merge, the conflict resolution and the lifecycle pl
 - [ ] Add to the `7f2fbdd` checklist: eviction coupled to `grid_publish_interval` and the 86400 s upper limit (finding 2); a valid but wrong `window_frame` on a vessel (finding 3).
 - [ ] Close the domain-87 loose end with the serial-test reason; record `read_only` as left to the owner (finding 4).
 - [ ] Before merge, confirm CI passed by hand (no branch protection on `jazzy`); expect 10 to 18 minutes (finding 5).
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-11-30 16:45 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: plan
+**Decision**: proceed
+
+Asked: "Proceed to implementation with F2 to F6 given to the implementer as corrections?" Owner's answer: "Proceed (Recommended)". Asked also: "Should this pull request also add a guard that drops a sounding cloud older than the transform history, with a counted warning, instead of placing it with the latest transform?" Owner's answer: "Add the guard here (Recommended)". So the implementation adds, as a follow-up commit with a test, a guard in the ping path: a cloud whose stamp is older than the tf buffer's history is dropped and counted, not georeferenced with the latest transform. The `soundings_queue_depth` default (5 or 100) is still his at the publish checkpoint.
