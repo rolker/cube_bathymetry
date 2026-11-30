@@ -407,10 +407,25 @@ public:
     //    on `grid` (the bounded collision-avoidance view that replaces the old
     //    whole-survey publish).
     //  - base_link_frame: vessel frame used to center the CA window.
+    //  - window_frame: when set, the window is centred on THIS frame instead of
+    //    base_link_frame (same lookup earth <- frame, same fallbacks). A static
+    //    frame gives a fixed window: one node fusing several vessels' soundings
+    //    (the four-boat demo) publishes the whole area from a frame at its
+    //    centre with the radius covering it, instead of following one hull.
+    //    Empty (default) keeps the vessel-centred behaviour.
+    //  - grid_publish_interval: least time between two `grid` publishes, in
+    //    seconds of message stamp. The publish is driven by the soundings
+    //    stream: the first cloud folded in once the interval has elapsed is
+    //    the one that publishes, so a cloud is visible on `grid` at most one
+    //    interval plus one ping period after it arrives. Was a 5.0 s constant.
     max_resident_tiles_ =
       static_cast<std::size_t>(declareOnce<int64_t>("max_resident_tiles", 64));
     ca_window_radius_m_ = declareOnce<double>("ca_window_radius_m", 200.0);
     base_link_frame_ = declareOnce<std::string>("base_link_frame", "base_link");
+    window_frame_ = declareOnce<std::string>("window_frame", "");
+    grid_publish_interval_s_ = declareOnce<double>("grid_publish_interval", 5.0);
+    grid_publish_interval_s_ = usableIntervalOrDefault(
+      "grid_publish_interval", grid_publish_interval_s_, 5.0);
 
     // (The coherence WARN against the CA window runs once the sheet is built.)
 
@@ -698,8 +713,31 @@ public:
       "~/coverage_requests", rclcpp::QoS(10).reliable(),
       std::bind(&CubeBathymetry::tileRequestCallback, this, std::placeholders::_1));
 
+    // Soundings queue depth. The subscription stays BEST_EFFORT (SensorDataQoS):
+    // detections_to_pointcloud publishes best effort, and a RELIABLE reader
+    // does not match a best-effort writer at all, so "reliable" would mean no
+    // soundings rather than no drops. Best effort also never makes a sonar
+    // driver block or retransmit over a radio link. What a deeper queue buys is
+    // room for the clouds that arrive while this node's single executor thread
+    // is busy (a grid publish, an eviction save, a reset): SensorDataQoS keeps
+    // 5, which is 0.1-0.25 s of a 20-50 Hz sonar and 0.14 s of the four-boat
+    // demo's ~35 clouds/s, so any longer stall overwrote clouds silently. The
+    // default of 100 is 2-5 s of one 20-50 Hz sonar: it covers a multi-second
+    // stall for a few MB of RAM even at 1024 beams per cloud. A deeper queue does
+    // not add latency while the node keeps up; under a sustained overload it
+    // bounds how stale the cloud being folded in can be (depth / rate).
+    rcl_interfaces::msg::ParameterDescriptor queue_desc;
+    queue_desc.description =
+      "Depth of the best-effort soundings subscription queue (KEEP_LAST). "
+      "Clouds arriving while the executor is busy wait here; beyond the depth "
+      "the oldest is overwritten silently. Default 100 (2-5 s of a 20-50 Hz "
+      "sonar). Read at configure; read_only.";
+    queue_desc.read_only = true;
+    const std::int64_t queue_raw =
+      declareOnce<int64_t>("soundings_queue_depth", kDefaultSoundingsQueueDepth, queue_desc);
+    soundings_queue_depth_ = usableQueueDepthOrDefault(queue_raw);
     ping_subscription_ = create_subscription<sensor_msgs::msg::PointCloud2>("soundings",
-      rclcpp::SensorDataQoS(),
+      rclcpp::SensorDataQoS().keep_last(soundings_queue_depth_),
       std::bind(&CubeBathymetry::pingCallback, this, std::placeholders::_1));
 
     // SonarInfo curve delivery (#102): the driver declares the sensor's
@@ -973,6 +1011,25 @@ private:
     gain_declaration_ = cube::GainDeclaration();
   }
 
+  /// Soundings queue depth: default and the accepted range. The cap keeps a typo
+  /// (an extra zero or two) from reserving an unbounded history in the middleware.
+  static constexpr std::int64_t kDefaultSoundingsQueueDepth = 100;
+  static constexpr std::int64_t kMaxSoundingsQueueDepth = 10000;
+
+  /// @p value when it is a usable queue depth (1 to kMaxSoundingsQueueDepth);
+  /// otherwise warn and return the default. The parameter is read_only, so it
+  /// keeps showing the value as given; the WARN names the depth in use.
+  std::size_t usableQueueDepthOrDefault(std::int64_t value)
+  {
+    if (value >= 1 && value <= kMaxSoundingsQueueDepth) {
+      return static_cast<std::size_t>(value);
+    }
+    RCLCPP_WARN(get_logger(),
+      "soundings_queue_depth=%" PRId64 " is not in [1, %" PRId64 "]; using default %" PRId64,
+      value, kMaxSoundingsQueueDepth, kDefaultSoundingsQueueDepth);
+    return static_cast<std::size_t>(kDefaultSoundingsQueueDepth);
+  }
+
   /// Release everything on_configure and on_activate created, so nothing of the
   /// old configuration can run afterwards. Shared by on_cleanup (after its final
   /// flush has succeeded) and on_shutdown (which cannot refuse). Safe to call
@@ -1095,6 +1152,8 @@ private:
   // Incremental per-tile coverage stream (~/tiles, #70).
   rclcpp_lifecycle::LifecyclePublisher<grid_map_msgs::msg::GridMap>::SharedPtr tiles_publisher_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr ping_subscription_;
+  // Depth the soundings subscription was created with (soundings_queue_depth).
+  std::size_t soundings_queue_depth_ = kDefaultSoundingsQueueDepth;
 
   // SonarInfo curve delivery state (#102). All touched only from the node's
   // single-threaded executor (configure + subscription callbacks).
@@ -1349,6 +1408,8 @@ private:
   std::size_t max_resident_tiles_ = 64;
   double ca_window_radius_m_ = 200.0;
   std::string base_link_frame_ = "base_link";
+  std::string window_frame_;                 // empty: the window follows base_link_frame_
+  double grid_publish_interval_s_ = 5.0;     // least seconds between `grid` publishes
 
   // Last known vessel position, cached so a brief vessel-TF gap keeps the CA
   // window bounded (reuse the last fix) instead of falling back to the full set.
@@ -1438,31 +1499,40 @@ private:
     publishDirtyTiles(map_from_earth);
   }
 
+  // The frame the `grid` window is centred on: window_frame when set (a static
+  // frame makes the window fixed), else the vessel's base_link_frame.
+  const std::string & windowCentreFrame() const
+  {
+    return window_frame_.empty() ? base_link_frame_ : window_frame_;
+  }
+
   // Collision-avoidance grid: project only the resident tiles within
-  // ca_window_radius_m of the vessel onto the existing `grid` topic (bounded
-  // extent, unchanged contract). Unknown cells in the window are NaN (lethal
-  // under the costmap's unsurveyed_is_lethal). On a vessel-TF miss, reuse the last
-  // known vessel position so the window stays bounded through brief TF gaps; only
-  // before any fix has ever been seen do we fall back to the full resident set
-  // (itself bounded by eviction) so the CA grid stays alive rather than starving.
+  // ca_window_radius_m of the window centre (the vessel, or window_frame) onto
+  // the existing `grid` topic (bounded extent, unchanged contract). Unknown cells
+  // in the window are NaN (lethal under the costmap's unsurveyed_is_lethal). On a
+  // centre-TF miss, reuse the last known centre so the window stays bounded
+  // through brief TF gaps; only before any fix has ever been seen do we fall back
+  // to the full resident set (itself bounded by eviction) so the CA grid stays
+  // alive rather than starving.
   void publishCaGrid(const Eigen::Isometry3d & map_from_earth)
   {
     std::vector<std::shared_ptr<const cube::GeoGrid>> window;
     double lat = 0.0;
     double lon = 0.0;
-    if(lookupVesselLatLon(lat, lon)) {
+    const std::string & centre_frame = windowCentreFrame();
+    if(lookupVesselLatLon(centre_frame, lat, lon)) {
       last_vessel_lat_ = lat;
       last_vessel_lon_ = lon;
       have_vessel_pos_ = true;
       window = gridsInCaWindow(lat, lon);
     } else if(have_vessel_pos_) {
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
-        "No vessel transform earth <- " << base_link_frame_ << "; reusing the last "
-        "known vessel position to keep the CA window bounded");
+        "No window-centre transform earth <- " << centre_frame << "; reusing the "
+        "last known centre to keep the CA window bounded");
       window = gridsInCaWindow(last_vessel_lat_, last_vessel_lon_);
     } else {
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
-        "No vessel transform earth <- " << base_link_frame_ << " yet; publishing "
+        "No window-centre transform earth <- " << centre_frame << " yet; publishing "
         "the full resident set as the CA grid (bounded by eviction)");
       for (const auto & g : geo_map_sheet_->grids()) {
         window.push_back(g);
@@ -2479,7 +2549,8 @@ private:
   /// does not replace; AllCallbacksShareTheDefaultGroup pins what they hold.) The
   /// cost is that the prime is a whole-store disk read that BLOCKS the executor
   /// for its duration while the node is active (unlike configure): the
-  /// best-effort depth-5 ping subscription drops pings meanwhile.
+  /// best-effort ping subscription drops pings meanwhile once soundings_queue_depth
+  /// are queued.
   ///
   /// A reset also refuses when the running session primed prior-store tiles (it has
   /// the blunder gate) and the rebuild primes none: load() does not throw for a prior
@@ -2608,12 +2679,12 @@ private:
   /// the swap, outside the build's own try block.
   std::function<void()> reset_fault_injector_;
 
-  // Vessel lat/lon from earth <- base_link (translation = the ECEF position of
-  // the base_link origin).
-  bool lookupVesselLatLon(double & lat, double & lon)
+  // Lat/lon of a frame's origin from earth <- frame (translation = the ECEF
+  // position of the origin): the vessel's base_link, or the window frame.
+  bool lookupVesselLatLon(const std::string & frame, double & lat, double & lon)
   {
     geometry_msgs::msg::TransformStamped t;
-    if(!lookupAtOrLatest("earth", base_link_frame_, get_clock()->now(), t)) {
+    if(!lookupAtOrLatest("earth", frame, get_clock()->now(), t)) {
       return false;
     }
     gz4d::GeoPointECEF ecef(
@@ -3102,7 +3173,7 @@ private:
 
     if(last_grid_publish_time_.nanoseconds() == 0 ||
       rclcpp::Time(msg->header.stamp) - last_grid_publish_time_ >
-      rclcpp::Duration::from_seconds(5.0))
+      rclcpp::Duration::from_seconds(grid_publish_interval_s_))
     {
       publishBounded();
       // Evict OUTSIDE publishBounded so RAM bounding runs even when a publish-time
