@@ -426,6 +426,16 @@ public:
     grid_publish_interval_s_ = declareOnce<double>("grid_publish_interval", 5.0);
     grid_publish_interval_s_ = usableIntervalOrDefault(
       "grid_publish_interval", grid_publish_interval_s_, 5.0);
+    // Say where the window is centred: a window_frame set by mistake in a vessel
+    // launch would otherwise hold the collision-avoidance window still while the
+    // hull leaves it, without a word.
+    RCLCPP_INFO(get_logger(),
+      "grid window: %.0f m around %s (%s), published at most every %g s",
+      ca_window_radius_m_, windowCentreFrame().c_str(),
+      window_frame_.empty() ?
+      "base_link_frame: follows the vessel" :
+      "window_frame: does NOT follow the vessel; a static frame holds it fixed",
+      grid_publish_interval_s_);
 
     // (The coherence WARN against the CA window runs once the sheet is built.)
 

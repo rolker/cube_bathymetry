@@ -96,6 +96,12 @@ The coherence WARN on `max_resident_tiles` applies to the window around either
 centre: the budget must cover the tiles of radius plus one span, or a window tile
 can be evicted (only with a `draft_dir`; without one tiles stay resident).
 
+**Do not set `window_frame` on a node whose `grid` feeds collision avoidance for one
+hull.** The window then stays on that frame while the hull leaves it, and nothing warns:
+a valid frame is a valid setting. `configure` logs the centre in use
+(`grid window: 200 m around base_link (base_link_frame: follows the vessel), ...`);
+check that line in a vessel's launch log.
+
 ## Soundings ingest (`cube_bathymetry_node`)
 
 | Parameter | Type / default | When read | What it does |
