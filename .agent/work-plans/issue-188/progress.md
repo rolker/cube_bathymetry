@@ -90,3 +90,46 @@ Asked: "Accept the review and plan the first part, and should that part be slice
 **Plan**: `.agent/work-plans/issue-188/plan.md` at `241a957`
 
 Five pull requests, each a prefix of the field branch merged with `jazzy`; part 1 (`7f2fbdd`, `6f2f48a`) is detailed: `git merge --no-ff 6f2f48a`, one conflict (node members hunk, keep both, resolution written out), field code verified in the right configure and cleanup steps, per-commit review checklists, and the owner's queue-depth evidence (5 or 100) with the one-line alternative. Jazzy CI is the only build gate (about 10 to 13 minutes, industrial_ci with ament linters); the new test needs ROS.
+
+## Plan Review
+**Status**: complete
+**When**: 2026-11-30 15:54 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: ready
+
+**Issue**: #188 — Field import: cube_bathymetry (2026-10-23), grid window, soundings queue, ingest report, publish thread, coverage reset gate and drying rule
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `241a957`
+**Branch**: `feature/issue-188`
+**Serves**: "Goals file: none registered for the project. In practice the vessel `grid` collision-avoidance window and coverage scoring; design document: none." (checked: the project keeps no goals or design file; not a finding)
+
+### Evaluation
+
+| Dimension | Verdict | Notes |
+|---|---|---|
+| Scope | Good | Part 1 = `7f2fbdd` + `6f2f48a`, as the owner settled; parts 2 to 5 noted only, by design. |
+| Issue alignment | Good | Carries every Issue Review action into its part (slice-4 lifecycle re-read, two conflicting files on `jazzy`, CI as only gate, `marine_interfaces` follow-up in part 5). |
+| File targeting | Good | Trial merge (`git merge-tree HEAD 6f2f48a`) reproduced: README.md and CMakeLists.txt auto-merge, one conflict in `cube_bathymetry_node.hpp` lines 987-1031 of the merged file, exactly the hunk described. The resolution (ScopeExit, clearBackscatterAndGainState with its own `}`, then the constants and usableQueueDepthOrDefault closing on the shared `}`) is correct. |
+| Consequences | Good | Option A edit list is complete (descriptor, comment, README row and reset paragraph, two tests). |
+| Principle alignment | Good | Hardening kept proportionate; decision left to the owner with the alternative ready. Findings 1-3 sharpen the evidence and checklists. |
+| ADR compliance | Good | ADR-0013, ADR-0002 only; met. |
+| ROS conventions | Good | Lifecycle placement verified on the merged file: `window_frame`/`grid_publish_interval` declared in on_configure (merged 425-428) before the set-parameters callback (782); subscription created at 739 with `SensorDataQoS().keep_last(n)`, released at 1088 in `releaseConfiguredEntities()`, rebuilt on reconfigure; `pingCallback` gated on ACTIVE. |
+
+### Findings
+
+1. **[Principle alignment / owner evidence] (medium)** — The tf reading is right and should go to the owner, but it understates the effect. Verified: `tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock())` (merged line 536) takes tf2's default 10 s cache; `lookupAtOrLatest` (2965) catches `tf2::ExtrapolationException` (which is what a stamp older than the oldest dynamic-segment sample raises) and retries at `tf2::TimePointZero`, i.e. the latest transform; `pingCallback` (2995) uses it at the cloud's stamp. So a cloud that waits more than about 10 s is georeferenced with the latest (current) transform. Add to the decision summary: (a) the whole latest transform is used, so heading, roll and pitch are wrong too, not just position; across a swath, a roll or heading mismatch gives wrong depths and positions growing with beam angle, worse than "2 m per second of wait"; (b) those soundings go into the CUBE hypotheses, the draft store and the collision-avoidance `grid` and stay there until a reset; (c) the risk belongs to the fallback, not to the depth: any cloud arriving more than 10 s late hits it, and it can be removed independently of the default (reject clouds older than the buffer's cache instead of using the latest, or size the cache to depth / rate). Say the decision summary is "depth plus, optionally, this guard", so the owner does not read depth 5 as the only way to avoid misplacement.
+2. **[Review checklist, 7f2fbdd] (medium)** — `grid_publish_interval` also gates `evictColdTiles()` (merged lines 3175-3184: eviction runs only when a publish is due). The validator accepts up to `kMaxTimerIntervalSeconds` = 86400 s, so a long interval silently suspends the RAM bound that ADR-0001/#70 depends on. Add to the checklist: is eviction coupled to the publish interval on purpose, and is the upper limit sane for a vessel (or should eviction run on its own cadence)? The checklist currently checks only the short end.
+3. **[Review checklist, 7f2fbdd] (minor)** — The checklist covers a `window_frame` that never appears on TF but not a valid frame set by mistake on a vessel (e.g. `map` or a static survey-area frame in a vessel launch): the collision-avoidance window then stays fixed while the hull leaves it, with no warning. Add: is the centre frame logged at configure, and does the README say not to set `window_frame` on a node whose `grid` feeds collision avoidance for one hull?
+4. **[Loose ends] (minor)** — `ROS_DOMAIN_ID` 87: not three tests but every test using `CUBE_ISOLATED_TEST_ENV` (test_node_lifecycle, test_grid_window, test_reset_cube_nodes and the pytests at merged CMakeLists lines ~571-597) share it. ctest runs one package's tests serially, and industrial_ci's colcon test is sequential by default (`PARALLEL_TESTS` unset in `ci.yml`), so there is no collision in CI; close this loose end with that reason. `read_only` for `window_frame` / `grid_publish_interval`: the README table already has a "When read: configure" column, so the doc half is done; leave read_only as the owner's follow-up, honestly left.
+5. **[Verification] (minor)** — CI description verified against `.github/workflows/ci.yml`: one job, `ros-industrial/industrial_ci@master`, ubuntu-24.04, `ROS_DISTRO: jazzy`, GHCR image, `upstream.repos`, ccache; no extra test args. Recent pull_request runs took 10.5 to 18 minutes (the 2026-11-23 part-1 backport ran ~18 min), so "10 to 13" is a little low. Also `jazzy` has no branch protection (API: "Branch not protected"), so CI passing is not enforced at merge; the host must check it before `merge_pr.sh`.
+6. **[Owner evidence arithmetic] (nit)** — Tables check out (staleness = depth / rate; 32 B x beams per cloud). The depth-10000 column mixes units slightly (256 beams: 78 MiB, 512: 156 MiB, shown as 80 and 160); harmless.
+
+### Summary
+
+The plan is ready. The trial merge, the conflict resolution and the lifecycle placement all hold on the merged file. The tf reading is correct (10 s default cache in this node; older clouds get the latest pose). Finding 1 should be folded into the PR's decision summary so the owner sees the full effect and that a guard separate from the depth exists. Findings 2 and 3 add real CA/RAM risks to the review checklist.
+
+### Recommended Actions
+
+- [ ] Fold finding 1 (attitude too, permanence, CA grid, guard independent of depth) into the `## Decision summary` of the part 1 pull request.
+- [ ] Add to the `7f2fbdd` checklist: eviction coupled to `grid_publish_interval` and the 86400 s upper limit (finding 2); a valid but wrong `window_frame` on a vessel (finding 3).
+- [ ] Close the domain-87 loose end with the serial-test reason; record `read_only` as left to the owner (finding 4).
+- [ ] Before merge, confirm CI passed by hand (no branch protection on `jazzy`); expect 10 to 18 minutes (finding 5).
