@@ -72,3 +72,13 @@ The third conflict the issue names, `coverage_assessment/package.xml`, does NOT 
 - [ ] Treat Jazzy CI as the only check for the `jazzy`-based pull requests; do not run a Rolling build of them as a gate. Build and test the result of the `jazzy` into `rolling` hand merge once, and fix `test_grid_window.cpp` (`tf2_ros::StaticTransformBroadcaster`) and the `package.xml` `test_depend` there if Rolling needs it.
 - [ ] The plan may take slices 1 and 2 together to save a loop (`7f2fbdd` +429/-15, `6f2f48a` +107/-5, adjacent, one test file); the cost is that the owner's queue-depth default decision then rides in the same pull request as the clean window-frame slice and the first conflict. Slices 3 to 6 do not pair well: 3 takes the CMake conflict, 4 is the vessel-thread review, 6 is a rule decision.
 - [ ] In slice 6's description, name the `marine_interfaces` message comments that still state the old `area_covered` rule as a follow-up in that repository.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-11-30 15:01 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: issue-actions
+**Decision**: proceed
+
+Asked: "Accept the review and plan the first part, and should that part be slice 1 alone or slices 1 and 2 together?" Owner's answer: "Slices 1 and 2 together (Recommended)". So part 1 is field commits `7f2fbdd` and `6f2f48a` in one pull request, and the `soundings_queue_depth` default (5 or 100) comes to him at that pull request's publish checkpoint; the issue is delivered in five pull requests. The issue text is corrected as the review asked (two conflicting files on `jazzy`, not three). The other actions are carried into the plan for their slices.
