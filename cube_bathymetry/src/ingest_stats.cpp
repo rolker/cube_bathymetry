@@ -159,12 +159,15 @@ void IngestStats::record(const IngestSample & sample)
     max_callback_gap_s_ = std::max(max_callback_gap_s_, gap);
     if (gap > stall_threshold_s_) {
       // A stall only when the message that ends the gap was already waiting
-      // for most of it (kStallQueueWaitFraction); with no receipt time, any
-      // long gap counts, as there is nothing to tell the two apart.
+      // for most of it (kStallQueueWaitFraction), or for longer than the
+      // threshold itself: a stall that overflowed the keep-last queue leaves
+      // only the newest clouds, which waited about depth / rate of the gap.
+      // With no receipt time, any long gap counts, as there is nothing to
+      // tell the two apart.
       const bool wait_known = sample.received_ns > 0 && sample.callback_ns >= sample.received_ns;
       const double wait = wait_known ?
         1e-9 * static_cast<double>(sample.callback_ns - sample.received_ns) : 0.0;
-      if (!wait_known || wait > kStallQueueWaitFraction * gap) {
+      if (!wait_known || wait > kStallQueueWaitFraction * gap || wait > stall_threshold_s_) {
         ++stalls_;
       }
     }

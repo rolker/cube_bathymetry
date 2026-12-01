@@ -177,8 +177,9 @@ back with the first cloud.
   `~N of depth D queued` is the worst wait times the arrival rate.
 - **callback busy**, and the **longest gap between callbacks** (a stalled executor, or simply
   no traffic: read it with the message count) with the number of **executor stalls**: gaps over
-  0.5 s whose ending cloud had waited in the queue for more than half the gap, so the executor,
-  not the traffic, made the gap. A sonar slower than 2 Hz or a paused one is not a stall.
+  0.5 s whose ending cloud had waited in the queue for more than half the gap, or for more than
+  0.5 s itself (a stall that overflowed the queue leaves only the newest clouds), so the
+  executor, not the traffic, made the gap. A sonar slower than 2 Hz or a paused one is not a stall.
 - what the rmw gives decides what can be measured. Fast DDS and `rmw_zenoh` give the time the
   middleware received the cloud, on the system clock, and a publication sequence number: queue
   wait, stalls and exact loss are all measured (the boats run Fast DDS). Cyclone DDS gives the

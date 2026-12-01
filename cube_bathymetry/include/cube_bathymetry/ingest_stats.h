@@ -168,7 +168,9 @@ private:
     double max_callback_gap_s = 0.0;
   /// Callback gaps over the stall threshold that the executor caused: the
   /// message that ended the gap had waited in the queue for more than
-  /// IngestStats::kStallQueueWaitFraction of the gap. A gap with no traffic
+  /// IngestStats::kStallQueueWaitFraction of the gap, or for more than the
+  /// threshold itself (a stall that overflowed the keep-last queue leaves only
+  /// the newest messages, which waited about depth / rate). A gap with no traffic
   /// (a slow or paused sonar) is not a stall. The receipt time is the rmw's:
   /// Fast DDS and rmw_zenoh give the middleware's receive time (system clock),
   /// so stalls are measured; Cyclone DDS gives the take time, so the wait reads

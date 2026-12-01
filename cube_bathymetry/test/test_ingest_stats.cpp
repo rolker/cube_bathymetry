@@ -504,6 +504,37 @@ TEST(IngestStats, ExecutorStallUnderSteadyTrafficCounts)
   EXPECT_TRUE(report.warrants_warning());
 }
 
+// A stall long enough to overflow the keep-last queue: 10 Hz, depth 10, the executor
+// held 5 s. Only the ten newest clouds survive, so the first one taken waited 1 s of
+// the 5 s gap (less than half). Its wait alone is over the threshold: one stall, and
+// the loss by sequence is the executor's, not the wire's.
+TEST(IngestStats, StallThatOverflowsTheQueueCounts)
+{
+  cube::IngestStats stats(1.8, 64, 8, 0.5);
+  std::uint64_t seq = 1;
+  for (int i = 0; i < 20; ++i, ++seq) {
+    cube::IngestSample s = sample("a", 0.1 * i, seq);
+    s.received_ns = s.callback_ns - 1000000LL;
+    stats.record(s);
+  }
+  // Last callback at 1.9 s; held until 6.9 s. Clouds 2.0 .. 5.8 were overwritten;
+  // 5.9 .. 6.8 (ten of them) are taken from 6.9 s on, 1 ms apart.
+  seq += 39;
+  for (int i = 0; i < 10; ++i, ++seq) {
+    const double stamp = 5.9 + 0.1 * i;
+    cube::IngestSample s = sample("a", stamp, seq);
+    s.received_ns = kT0 + static_cast<std::int64_t>(stamp * 1e9);
+    s.callback_ns = kT0 + static_cast<std::int64_t>(6.9 * 1e9) + i * 1000000LL;
+    stats.record(s);
+  }
+  const auto report = stats.take(kT0 + 8 * kSecond);
+  EXPECT_NEAR(report.max_callback_gap_s, 5.0, 1e-6);
+  EXPECT_NEAR(report.queue_wait.max_s, 1.0, 1e-6);
+  EXPECT_EQ(report.stalls, 1u) << "the drain behind it is not a stall each";
+  EXPECT_EQ(report.sequence_missing(), 39u);
+  EXPECT_TRUE(report.warrants_warning());
+}
+
 // A sonar that pauses for 20 s (end of a survey line) and resumes, numbering every
 // cloud: the stamp heuristic sees a gap and prints its estimate, but the sequence
 // numbers show nothing lost, nothing waited, and the line stays INFO.

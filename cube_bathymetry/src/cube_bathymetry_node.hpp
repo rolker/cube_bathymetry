@@ -3245,7 +3245,8 @@ private:
   ///    "~N of depth D queued" is that times the arrival rate.
   ///  - the longest gap between callbacks: a stalled executor, or no traffic;
   ///    "executor stalls" counts only the gaps over the threshold whose ending
-  ///    message had waited in the queue for most of the gap (IngestStats).
+  ///    message had waited in the queue for most of the gap, or for longer
+  ///    than the threshold (IngestStats).
   ///  - "dropped by the node": EXACT count of whole clouds taken and then
   ///    dropped by pingCallback (no transform, older than the tf history,
   ///    unreadable), per source. Per-point drops inside a cloud are not counted
