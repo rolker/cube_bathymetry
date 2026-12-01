@@ -98,7 +98,8 @@ TEST(IngestStats, SequenceGoingBackwardsIsOutOfOrder)
   stats.record(sample("a", 0.3, 11));
   stats.record(sample("a", 0.4, 12));
   stats.record(sample("a", 0.5, 13));
-  const auto & s = sourceIn(stats.take(kT0 + kSecond), "a");
+  const auto report = stats.take(kT0 + kSecond);
+  const auto & s = sourceIn(report, "a");
   EXPECT_EQ(s.sequence_missing, 1u) << "11 was missing when 12 arrived";
   EXPECT_EQ(s.sequence_out_of_order, 2u);
 }
@@ -111,7 +112,8 @@ TEST(IngestStats, SequenceIsTrackedPerPublisher)
   for (std::uint64_t i = 1; i <= 20; ++i) {
     stats.record(sample("a", 0.05 * static_cast<double>(i), 100 + i, (i % 2) ? "p1" : "p2"));
   }
-  const auto & s = sourceIn(stats.take(kT0 + kSecond), "a");
+  const auto report = stats.take(kT0 + kSecond);
+  const auto & s = sourceIn(report, "a");
   // p1 sees 101, 103, ... and p2 102, 104, ...: one missing between each pair.
   EXPECT_EQ(s.sequence_missing, 18u);
 
@@ -120,7 +122,8 @@ TEST(IngestStats, SequenceIsTrackedPerPublisher)
     stats2.record(sample("a", 0.05 * static_cast<double>(i), i, (i % 2) ? "p1" : "p2"));
   }
   stats2.record(sample("a", 1.05, 1, "p3"));   // a new publisher starts at 1
-  const auto & s2 = sourceIn(stats2.take(kT0 + 2 * kSecond), "a");
+  const auto report2 = stats2.take(kT0 + 2 * kSecond);
+  const auto & s2 = sourceIn(report2, "a");
   EXPECT_EQ(s2.sequence_out_of_order, 0u);
 }
 
@@ -172,7 +175,8 @@ TEST(IngestStats, StampGapAgainstTheMedianPeriod)
   for (int i = 0; i < 5; ++i, t += 0.1) {
     stats.record(sample("a", t));
   }
-  const auto & s = sourceIn(stats.take(kT0 + 5 * kSecond), "a");
+  const auto report = stats.take(kT0 + 5 * kSecond);
+  const auto & s = sourceIn(report, "a");
   EXPECT_EQ(s.stamp_gaps, 1u);
   EXPECT_EQ(s.stamp_estimated_missing, 2u);
   EXPECT_NEAR(s.period_s, 0.1, 1e-9) << "the gap must not drag the median up";
@@ -189,7 +193,8 @@ TEST(IngestStats, JitterBelowTheFactorIsNotAGap)
     t += jitter[i % 6];
     stats.record(sample("a", t));
   }
-  const auto & s = sourceIn(stats.take(kT0 + 10 * kSecond), "a");
+  const auto report = stats.take(kT0 + 10 * kSecond);
+  const auto & s = sourceIn(report, "a");
   EXPECT_EQ(s.stamp_gaps, 0u);
   EXPECT_GT(s.period_s, 0.09);
   EXPECT_LT(s.period_s, 0.12);
@@ -202,7 +207,8 @@ TEST(IngestStats, NoGapBeforeThePeriodIsKnown)
   stats.record(sample("a", 0.0));
   stats.record(sample("a", 0.1));
   stats.record(sample("a", 5.0));   // a long hole, but only one interval known
-  const auto & s = sourceIn(stats.take(kT0 + 6 * kSecond), "a");
+  const auto report = stats.take(kT0 + 6 * kSecond);
+  const auto & s = sourceIn(report, "a");
   EXPECT_EQ(s.stamp_gaps, 0u);
   EXPECT_DOUBLE_EQ(s.period_s, 0.0);
 }
@@ -235,7 +241,8 @@ TEST(IngestStats, StampsThatDoNotAdvanceAreCounted)
   stats.record(sample("a", 1.1));   // same stamp again
   stats.record(sample("a", 0.5));   // older
   stats.record(sample("a", 1.2));   // back on cadence
-  const auto & s = sourceIn(stats.take(kT0 + 2 * kSecond), "a");
+  const auto report = stats.take(kT0 + 2 * kSecond);
+  const auto & s = sourceIn(report, "a");
   EXPECT_EQ(s.stamp_not_advancing, 2u);
   EXPECT_EQ(s.stamp_gaps, 0u) << "1.1 -> 1.2 is one period, not measured from 0.5";
 }
@@ -250,7 +257,8 @@ TEST(IngestStats, AgeIsNowMinusStamp)
   b.now_s = 10.15;
   stats.record(a);
   stats.record(b);
-  const auto & s = sourceIn(stats.take(kT0 + 11 * kSecond), "a");
+  const auto report = stats.take(kT0 + 11 * kSecond);
+  const auto & s = sourceIn(report, "a");
   EXPECT_EQ(s.age.count, 2u);
   EXPECT_NEAR(s.age.max_s, 0.25, 1e-9);
   EXPECT_NEAR(s.age.mean(), 0.15, 1e-9);
