@@ -232,7 +232,7 @@ window's last cloud): an idle node is silent, and the line comes back with the f
 
 | Parameter | Type / default | When read | What it does |
 |---|---|---|---|
-| `publish_thread` | bool, **`true`** | configure; `read_only` | Build and send the `grid` and `~/tiles` GridMaps on a worker thread instead of on the soundings thread. `false` is the old single-threaded path, with the same messages. |
+| `publish_thread` | bool, **`true`** | configure; `read_only` | Build and send the `grid` and `~/tiles` GridMaps on a worker thread instead of on the soundings thread. `false` is the old single-threaded path, with the same messages. The default is on, as the field machines run it, so every deployment that does not set it gets the thread. |
 
 A publish cycle is split in two. On the soundings thread, where everything that reads or
 changes the sheet runs: the window selection, one **snapshot** per tile (the finite cells of
@@ -243,11 +243,51 @@ it. The worker reads only the snapshots it was handed, which nothing else change
 needs no lock on the sheet; every ROS callback stays in the node's one default callback
 group on the `SingleThreadedExecutor`. At most one cycle waits for the worker: a newer one
 replaces its `grid` and adds its tiles (newest per tile), so the worker never falls behind
-and no tile's latest state is lost. A deactivate waits until the worker has sent the
-running and the waiting cycle (the publishers are still active then), so the last cycle's
-`~/tiles` are not lost; a reset, a cleanup and a shutdown wait for the running cycle and drop
-the waiting one. Either way no grid of the old session or of an inactive node goes out after
-them.
+and no tile's latest state is lost.
+
+What runs on which thread:
+
+| Thread | Runs | Publishes |
+|---|---|---|
+| executor (soundings) | every ROS callback: the soundings callback and CUBE's ingest, the window selection, the snapshots, the quantized coverage push with the tracker and catalog bookkeeping, eviction, the timers, the services, the lifecycle transitions | `~/coverage_tiles` and `~/coverage_catalog`; `grid` and `~/tiles` too with `publish_thread` false |
+| publish worker (`publish_thread` true) | the GridMap projection, fill, conversion and send, from the job's snapshots only | `grid` and `~/tiles`, and nothing else publishes them |
+| tf listener | `/tf` and `/tf_static` into the tf buffer (as before) | nothing |
+
+The worker writes only the job it was handed, the publish phase timings (under their mutex)
+and two log throttles (atomics). It never reads the sheet, the tracker, the catalog, the tf
+buffer or the ingest statistics. At most two jobs are alive at once, the running and the
+waiting one, each about 12 bytes per finite cell (about 10 MB at demo size).
+
+What it does not fix: in the four-boat demo ingest still stalled and soundings were lost at
+large grids (30,916 soundings once a publish cycle took about 0.5 s), because the snapshot
+(about 280 ms there) and the coverage push (about 240 ms) stay on the soundings thread. The
+thread takes the GridMap build and send off that thread, nothing more.
+
+The worker and the lifecycle (each case has a test that holds a job running and a second
+waiting across it, `PublishInFlight` in `test_grid_window`):
+
+- **deactivate** drains the worker: the running job and the waiting one are built and sent
+  before the transition returns, while the publishers are still active, so the last cycle's
+  `~/tiles` are not lost. It waits for at most those two jobs (no new one can be submitted:
+  the transition runs on the executor, which is the only thread that submits). Nothing is
+  published after it.
+- **`~/reset`** waits for the running job and drops the waiting one (it was built from the
+  sheet being replaced, counted as `grid_jobs_dropped`): no grid of the old session goes out
+  after the reset returns.
+- **cleanup**, **shutdown** (from any state, also from ACTIVE, which does not pass through
+  deactivate) and the **destructor** stop the worker: the running job is waited for, the
+  waiting one dropped, the thread joined, before the publishers are released.
+- **SIGINT/SIGTERM** (a terminal Ctrl-C, `ros2 launch` stopping) makes no transition:
+  `spinUntilStopped` stops the worker as soon as the executor has returned, before the final
+  tile flush. A job already running when the signal shut the context down may still send on
+  it, which rclcpp ignores.
+- A **configure that fails** after creating the worker leaves an idle thread that nothing can
+  feed (jobs are submitted only while ACTIVE) until the next configure replaces it, a
+  shutdown or the destructor.
+
+An error while building or sending is caught on the worker and logged as an ERROR at most
+every 5 s; the "Published CA grid" INFO comes at most every 10 s. Both throttles are on the
+steady clock, not the node clock, so under `use_sim_time` they follow wall time.
 
 Measured on a demo-sized window (`test_publish_worker`, `PublishSplit.StepTimings` with
 `CUBE_PUBLISH_BENCH_CELLS=500000 CUBE_PUBLISH_BENCH_CELL=2`: 4 tiles, 836 k finite cells,
