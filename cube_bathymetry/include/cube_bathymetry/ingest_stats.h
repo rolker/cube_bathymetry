@@ -153,10 +153,14 @@ private:
   /// Messages that were waiting in the queue at the worst moment, estimated as
   /// max queue wait x the window's mean arrival rate. Compare with the depth.
     double estimated_max_backlog = 0.0;
-  /// Longest time between two consecutive soundings callbacks (system clock),
-  /// and how many such gaps exceeded the stall threshold. A gap is either a
-  /// stalled executor or simply no traffic; read it with `received`.
+  /// Longest time between two consecutive soundings callbacks (system clock):
+  /// a stalled executor, or simply no traffic; read it with `received`.
     double max_callback_gap_s = 0.0;
+  /// Callback gaps over the stall threshold that the executor caused: the
+  /// message that ended the gap had waited in the queue for more than
+  /// IngestStats::kStallQueueWaitFraction of the gap. A gap with no traffic
+  /// (a slow or paused sonar) is not a stall. Without a receipt time (the rmw
+  /// gives none) every gap over the threshold counts.
     std::size_t stalls = 0;
   /// Time spent inside the soundings callback (ingest only).
     DurationSummary callback_busy;
@@ -166,8 +170,10 @@ private:
   /// Whole clouds the node took and then dropped, over all sources.
     std::size_t dropped() const;
   /// True when the periodic line should be a WARN: soundings were lost
-  /// (missing by sequence, dropped by the node, or estimated missing from
-  /// stamp gaps) or the executor stalled.
+  /// (missing by sequence, or dropped by the node), the executor stalled, or
+  /// a source WITHOUT sequence numbers shows stamp gaps. Where a source has
+  /// sequence numbers they are exact, and its stamp-gap estimate (which also
+  /// counts a paused sonar) is printed but does not make the line a WARN.
     bool warrants_warning() const;
   };
 
@@ -181,7 +187,8 @@ public:
   /// @param gap_factor        a stamp interval above gap_factor x median is a gap.
   /// @param period_window     intervals kept per source for the median.
   /// @param min_intervals     intervals needed before the median is trusted.
-  /// @param stall_threshold_s a callback gap above this counts as a stall.
+  /// @param stall_threshold_s a callback gap above this can count as a stall
+  ///                          (see IngestReport::stalls).
     explicit IngestStats(
       double gap_factor = 1.8, std::size_t period_window = 64,
       std::size_t min_intervals = 8, double stall_threshold_s = 0.5);
@@ -199,6 +206,16 @@ public:
     void clear();
 
     double stallThreshold() const {return stall_threshold_s_;}
+
+  /// A callback gap is a stall only when the message that ends it had waited
+  /// in the queue for more than this fraction of the gap. The gap runs from
+  /// one callback's entry to the next; whatever part of it the next message
+  /// spent queued is time the executor held it back, the rest is time with
+  /// nothing to take. More than half: the gap is mostly the executor's doing.
+  /// A sonar slower than the threshold, or paused, leaves a wait near zero; a
+  /// stall under steady traffic leaves a wait of the stall minus at most one
+  /// arrival period.
+    static constexpr double kStallQueueWaitFraction = 0.5;
 
 private:
     struct SourceState

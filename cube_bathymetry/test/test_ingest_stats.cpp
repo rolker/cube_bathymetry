@@ -263,7 +263,9 @@ TEST(IngestStats, UnknownReceiptTimeIsNotAWait)
   EXPECT_EQ(stats.take(kT0 + 2 * kSecond).queue_wait.count, 0u);
 }
 
-// The longest gap between callbacks, and the gaps above the stall threshold.
+// The longest gap between callbacks, and the gaps above the stall threshold that
+// the executor caused: the cloud that ends each 0.7 s gap arrived 50 ms into it and
+// waited 0.65 s (more than half the gap).
 TEST(IngestStats, CallbackGapsAndStalls)
 {
   cube::IngestStats stats(1.8, 64, 8, 0.5);
@@ -271,11 +273,161 @@ TEST(IngestStats, CallbackGapsAndStalls)
   for (std::int64_t ms : at) {
     cube::IngestSample s = sample("a", 0.001 * static_cast<double>(ms));
     s.callback_ns = kT0 + ms * 1000000LL;
+    s.received_ns = s.callback_ns - ((ms == 900 || ms == 1700) ? 650 : 1) * 1000000LL;
     stats.record(s);
   }
   const auto report = stats.take(kT0 + 2 * kSecond);
   EXPECT_NEAR(report.max_callback_gap_s, 0.7, 1e-9);
   EXPECT_EQ(report.stalls, 2u);
+  EXPECT_TRUE(report.warrants_warning());
+  EXPECT_NE(cube::formatIngestReport(report, 100, {}, {}).find("2 executor stalls"),
+    std::string::npos);
+}
+
+// The same 0.7 s gaps with no cloud waiting (nothing was published meanwhile) are
+// not stalls: the longest gap still shows them.
+TEST(IngestStats, GapWithoutAWaitingCloudIsNotAStall)
+{
+  cube::IngestStats stats(1.8, 64, 8, 0.5);
+  const std::int64_t at[] = {0, 100, 200, 900, 1000, 1700, 1800};   // ms
+  for (std::int64_t ms : at) {
+    cube::IngestSample s = sample("a", 0.001 * static_cast<double>(ms));
+    s.callback_ns = kT0 + ms * 1000000LL;
+    s.received_ns = s.callback_ns - 1000000LL;
+    stats.record(s);
+  }
+  const auto report = stats.take(kT0 + 2 * kSecond);
+  EXPECT_NEAR(report.max_callback_gap_s, 0.7, 1e-9);
+  EXPECT_EQ(report.stalls, 0u);
+  EXPECT_FALSE(report.warrants_warning());
+}
+
+// A 1 Hz sonar (deep water), every cloud numbered and taken 2 ms after receipt:
+// every callback gap is 1 s, none is a stall, and the line is INFO.
+TEST(IngestStats, OneHertzSourceWithNoLossDoesNotWarn)
+{
+  cube::IngestStats stats;
+  for (std::uint64_t i = 1; i <= 30; ++i) {
+    cube::IngestSample s = sample("deep/mbes", static_cast<double>(i), i);
+    s.received_ns = s.callback_ns - 2000000LL;
+    stats.record(s);
+  }
+  const auto report = stats.take(kT0 + 31 * kSecond);
+  EXPECT_NEAR(report.max_callback_gap_s, 1.0, 1e-9);
+  EXPECT_EQ(report.stalls, 0u);
+  EXPECT_EQ(report.sequence_missing(), 0u);
+  EXPECT_EQ(report.stamp_estimated_missing(), 0u);
+  EXPECT_FALSE(report.warrants_warning());
+}
+
+// A real stall under 10 Hz traffic: the executor is held 2 s, the clouds queue
+// (none lost: the queue is deep enough), and the first one taken afterwards had
+// waited 1.9 s of the 2 s gap. One stall, and a WARN.
+TEST(IngestStats, ExecutorStallUnderSteadyTrafficCounts)
+{
+  cube::IngestStats stats;
+  std::uint64_t seq = 1;
+  for (int i = 0; i < 20; ++i, ++seq) {
+    cube::IngestSample s = sample("a", 0.1 * i, seq);
+    s.received_ns = s.callback_ns - 1000000LL;
+    stats.record(s);
+  }
+  // Last callback at 1.9 s. The next cloud (stamp 2.0) arrived at 2.0 s and
+  // was taken at 3.9 s; the 19 behind it drain 1 ms apart.
+  for (int i = 0; i < 20; ++i, ++seq) {
+    cube::IngestSample s = sample("a", 2.0 + 0.1 * i, seq);
+    s.received_ns = kT0 + static_cast<std::int64_t>((2.0 + 0.1 * i) * 1e9);
+    s.callback_ns = kT0 + static_cast<std::int64_t>(3.9 * 1e9) + i * 1000000LL;
+    stats.record(s);
+  }
+  const auto report = stats.take(kT0 + 5 * kSecond);
+  EXPECT_NEAR(report.max_callback_gap_s, 2.0, 1e-6);
+  EXPECT_EQ(report.stalls, 1u);
+  EXPECT_EQ(report.sequence_missing(), 0u);
+  EXPECT_NEAR(report.queue_wait.max_s, 1.9, 1e-6);
+  EXPECT_TRUE(report.warrants_warning());
+}
+
+// A sonar that pauses for 20 s (end of a survey line) and resumes, numbering every
+// cloud: the stamp heuristic sees a gap and prints its estimate, but the sequence
+// numbers show nothing lost, nothing waited, and the line stays INFO.
+TEST(IngestStats, PausedSourceWithSequenceNumbersDoesNotWarn)
+{
+  cube::IngestStats stats;
+  std::uint64_t seq = 1;
+  double t = 0.0;
+  for (int i = 0; i < 20; ++i, t += 0.1) {
+    auto s = sample("a", t, seq++);
+    s.received_ns = s.callback_ns - 1000000LL;
+    stats.record(s);
+  }
+  t += 20.0;
+  for (int i = 0; i < 5; ++i, t += 0.1) {
+    auto s = sample("a", t, seq++);
+    s.received_ns = s.callback_ns - 1000000LL;
+    stats.record(s);
+  }
+  const auto report = stats.take(kT0 + 30 * kSecond);
+  const auto & a = sourceIn(report, "a");
+  EXPECT_TRUE(a.has_sequence);
+  EXPECT_EQ(a.sequence_missing, 0u);
+  EXPECT_EQ(a.stamp_gaps, 1u);
+  EXPECT_GT(a.stamp_estimated_missing, 100u);
+  EXPECT_EQ(report.stalls, 0u) << "a pause is not a stall";
+  EXPECT_FALSE(report.warrants_warning());
+  EXPECT_NE(cube::formatIngestReport(report, 100, {}, {}).find("stamp gaps 1"),
+    std::string::npos) << "the estimate still prints";
+}
+
+// A short stamp gap (one cloud's slot) on a numbered source with no sequence gap:
+// the publisher skipped a ping, nothing was lost here. Printed, not a WARN.
+TEST(IngestStats, StampGapWithoutSequenceGapDoesNotWarn)
+{
+  cube::IngestStats stats;
+  std::uint64_t seq = 1;
+  double t = 0.0;
+  for (int i = 0; i < 20; ++i, t += 0.1) {
+    stats.record(sample("a", t, seq++));
+  }
+  t += 0.1;
+  for (int i = 0; i < 5; ++i, t += 0.1) {
+    stats.record(sample("a", t, seq++));
+  }
+  const auto report = stats.take(kT0 + 5 * kSecond);
+  EXPECT_EQ(sourceIn(report, "a").stamp_estimated_missing, 1u);
+  EXPECT_EQ(report.sequence_missing(), 0u);
+  EXPECT_FALSE(report.warrants_warning());
+}
+
+// Without sequence numbers the stamp heuristic is all there is: the same gap WARNs.
+TEST(IngestStats, StampGapWithoutSequenceNumbersWarns)
+{
+  cube::IngestStats stats;
+  double t = 0.0;
+  for (int i = 0; i < 20; ++i, t += 0.1) {
+    stats.record(sample("a", t));
+  }
+  t += 0.1;
+  for (int i = 0; i < 5; ++i, t += 0.1) {
+    stats.record(sample("a", t));
+  }
+  const auto report = stats.take(kT0 + 5 * kSecond);
+  EXPECT_FALSE(sourceIn(report, "a").has_sequence);
+  EXPECT_EQ(report.stamp_estimated_missing(), 1u);
+  EXPECT_TRUE(report.warrants_warning());
+}
+
+// With no receipt time from the rmw there is no wait to tell a stall from a quiet
+// spell: every gap over the threshold counts, as before.
+TEST(IngestStats, UnknownReceiptTimeFallsBackToTheGapAlone)
+{
+  cube::IngestStats stats(1.8, 64, 8, 0.5);
+  for (int i = 0; i < 4; ++i) {
+    auto s = sample("a", static_cast<double>(i));
+    s.received_ns = 0;
+    stats.record(s);
+  }
+  EXPECT_EQ(stats.take(kT0 + 5 * kSecond).stalls, 3u);
 }
 
 // take() closes the window: counters restart, but the per-source cursors carry

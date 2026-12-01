@@ -142,8 +142,9 @@ sample. A chain of static transforms never extrapolates, so it is never dropped;
 sensor mount under a dynamic vessel pose is decided by the vessel pose.
 
 Every `ingest_report_interval` the node logs one `Soundings ingest over ...` line (WARN when
-anything was missing or dropped or the executor stalled, INFO otherwise; nothing when no cloud
-arrived and nothing was published):
+clouds were missing by publisher sequence, dropped by the node, or estimated missing from stamp
+gaps on a source without sequence numbers, or when the executor stalled; INFO otherwise;
+nothing when no cloud arrived and nothing was published):
 
 - **missing by publisher seq**: exact. The clouds a publisher numbered that this subscription
   never took, lost on the wire or overwritten in the queue. It needs an rmw that fills
@@ -156,11 +157,16 @@ arrived and nothing was published):
   otherwise ingested (non-finite position or uncertainty; their own throttled WARN gives the
   count), and clouds that arrive while the node is not `active` (not recorded at all).
 - **est. missing by stamp gaps**: a heuristic. Header-stamp intervals longer than 1.8 times
-  the source's median period, and the clouds they imply. A sonar that paused looks the same.
+  the source's median period, and the clouds they imply. A sonar that paused, or the gap
+  between two survey lines, looks the same, so for a source with sequence numbers (exact) it is
+  printed but does not make the line a WARN.
 - **queue wait**: from middleware receipt to the callback, which is the backlog in time;
   `~N of depth D queued` is the worst wait times the arrival rate.
-- **callback busy**, and the **longest gap between callbacks** with the count over 0.5 s (a
-  stalled executor, or simply no traffic: read it with the message count).
+- **callback busy**, and the **longest gap between callbacks** (a stalled executor, or simply
+  no traffic: read it with the message count) with the number of **executor stalls**: gaps over
+  0.5 s whose ending cloud had waited in the queue for more than half the gap, so the executor,
+  not the traffic, made the gap. A sonar slower than 2 Hz or a paused one is not a stall. On an
+  rmw that gives no receipt time every gap over 0.5 s counts.
 - per source (`frame_id`): count, sequence and stamp gaps, the median period, the longest
   interval, the clouds dropped by reason (when any), and the age (`now - header.stamp`, node
   clock).

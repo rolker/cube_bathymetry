@@ -99,7 +99,15 @@ std::size_t IngestReport::dropped() const
 
 bool IngestReport::warrants_warning() const
 {
-  return sequence_missing() > 0 || dropped() > 0 || stamp_estimated_missing() > 0 || stalls > 0;
+  if (sequence_missing() > 0 || dropped() > 0 || stalls > 0) {
+    return true;
+  }
+  for (const auto & s : sources) {
+    if (!s.has_sequence && s.stamp_estimated_missing > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 IngestStats::IngestStats(
@@ -143,7 +151,15 @@ void IngestStats::record(const IngestSample & sample)
     const double gap = 1e-9 * static_cast<double>(sample.callback_ns - last_callback_ns_);
     max_callback_gap_s_ = std::max(max_callback_gap_s_, gap);
     if (gap > stall_threshold_s_) {
-      ++stalls_;
+      // A stall only when the message that ends the gap was already waiting
+      // for most of it (kStallQueueWaitFraction); with no receipt time, any
+      // long gap counts, as there is nothing to tell the two apart.
+      const bool wait_known = sample.received_ns > 0 && sample.callback_ns >= sample.received_ns;
+      const double wait = wait_known ?
+        1e-9 * static_cast<double>(sample.callback_ns - sample.received_ns) : 0.0;
+      if (!wait_known || wait > kStallQueueWaitFraction * gap) {
+        ++stalls_;
+      }
     }
   }
   last_callback_ns_ = sample.callback_ns;
@@ -309,7 +325,7 @@ std::string formatIngestReport(
     " queued at worst); callback busy " <<
     fixed(report.window_s > 0.0 ? 100.0 * report.callback_busy.sum_s / report.window_s : 0.0, 0) <<
     "% (max " << ms(report.callback_busy.max_s) << " ms); longest gap between callbacks " <<
-    ms(report.max_callback_gap_s) << " ms, " << report.stalls << " over the stall threshold";
+    ms(report.max_callback_gap_s) << " ms, " << report.stalls << " executor stalls";
   for (const auto & s : report.sources) {
     out << " | " << s.source << ": " << s.received << " msgs, seq missing ";
     if (s.has_sequence) {

@@ -3233,17 +3233,21 @@ private:
   ///    rmw that fills publication_sequence_number (Fast DDS does; "n/a"
   ///    otherwise). It cannot see clouds published before the first one taken.
   ///  - "est. missing by stamp gaps": HEURISTIC, from header stamps against the
-  ///    source's median period; it also counts a sonar that paused.
+  ///    source's median period; it also counts a sonar that paused, so it makes
+  ///    the line a WARN only for a source without sequence numbers.
   ///  - queue wait: middleware receipt to callback entry, the backlog in time;
   ///    "~N of depth D queued" is that times the arrival rate.
-  ///  - the longest gap between callbacks: a stalled executor, or no traffic.
+  ///  - the longest gap between callbacks: a stalled executor, or no traffic;
+  ///    "executor stalls" counts only the gaps over the threshold whose ending
+  ///    message had waited in the queue for most of the gap (IngestStats).
   ///  - "dropped by the node": EXACT count of whole clouds taken and then
   ///    dropped by pingCallback (no transform, older than the tf history,
   ///    unreadable), per source. Per-point drops inside a cloud are not counted
   ///    (their own throttled WARN covers them), nor clouds taken while inactive
   ///    (not recorded at all).
-  /// WARN when anything was missing or dropped or the executor stalled, else
-  /// INFO (IngestReport::warrants_warning).
+  /// WARN when anything was missing (by sequence; by stamp gaps only without
+  /// sequence numbers) or dropped, or the executor stalled, else INFO
+  /// (IngestReport::warrants_warning).
   void logIngestReport()
   {
     const cube::IngestReport report = ingest_stats_.take(systemNowNs());
