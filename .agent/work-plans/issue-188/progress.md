@@ -885,3 +885,13 @@ Specialists: static analysis (cppcheck warning,performance on `cube_bathymetry_n
 ### Verified
 - Rolling, build dir first on `LD_LIBRARY_PATH`: `make -j4 cube_bathymetry_node test_node_lifecycle test_ingest_stats test_publish_worker`; `test_ingest_stats` 40 passed; `ROS_DOMAIN_ID=87 test_node_lifecycle` 68 passed; `test_publish_worker` 10 passed; `test_grid_window` with the temporary `(*helper_)` change (restored, `git status` clean) at `ROS_DOMAIN_ID=87`: 33 passed.
 - Not run: ThreadSanitizer (fix pass's clean run relied on), Jazzy build (CI), uncrustify/cpplint, mutation tests.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 15:03 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: address
+
+Part 3. Round 2 of part 3's pre-push review approved the branch (0 must-fix, 7 suggestions). Asked how to publish; owner's answer: "Small fix pass, then push (Recommended)": fix suggestion 1 (test flake from the split), 2 (README claims), 3 (a test pinning grid-first), 7 (gate guards in `test_publish_worker`) and the README half of 4, then push and open the pull request with CI as the check and NO further review round. Asked whether to post the items left alone to #189; owner's answer: "Post to #189 (Recommended)" (posted).
