@@ -192,10 +192,12 @@ private:
   /// Whole clouds the node took and then dropped, over all sources.
     std::size_t dropped() const;
   /// True when the periodic line should be a WARN: soundings were lost
-  /// (missing by sequence, or dropped by the node), the executor stalled, or
-  /// a source WITHOUT sequence numbers shows stamp gaps. Where a source has
-  /// sequence numbers they are exact, and its stamp-gap estimate (which also
-  /// counts a paused sonar) is printed but does not make the line a WARN.
+  /// (missing by sequence, or dropped by the node), or a source WITHOUT
+  /// sequence numbers shows stamp gaps. Where a source has sequence numbers
+  /// they are exact, and its stamp-gap estimate (which also counts a paused
+  /// sonar) is printed but does not make the line a WARN. Executor stalls
+  /// are printed in the line but do not make it a WARN by themselves: a
+  /// stall that lost nothing is an INFO line.
     bool warrants_warning() const;
   };
 

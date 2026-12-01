@@ -493,7 +493,7 @@ TEST(IngestStats, CallbackGapsAndStalls)
   const auto report = stats.take(kT0 + 2 * kSecond);
   EXPECT_NEAR(report.max_callback_gap_s, 0.7, 1e-9);
   EXPECT_EQ(report.stalls, 2u);
-  EXPECT_TRUE(report.warrants_warning());
+  EXPECT_FALSE(report.warrants_warning()) << "a stall with nothing lost is an INFO line";
   EXPECT_NE(cube::formatIngestReport(report, 100, {}, {}).find("2 executor stalls"),
     std::string::npos);
 }
@@ -536,7 +536,7 @@ TEST(IngestStats, OneHertzSourceWithNoLossDoesNotWarn)
 
 // A real stall under 10 Hz traffic: the executor is held 2 s, the clouds queue
 // (none lost: the queue is deep enough), and the first one taken afterwards had
-// waited 1.9 s of the 2 s gap. One stall, and a WARN.
+// waited 1.9 s of the 2 s gap. One stall, counted, and no WARN: nothing was lost.
 TEST(IngestStats, ExecutorStallUnderSteadyTrafficCounts)
 {
   cube::IngestStats stats;
@@ -559,7 +559,7 @@ TEST(IngestStats, ExecutorStallUnderSteadyTrafficCounts)
   EXPECT_EQ(report.stalls, 1u);
   EXPECT_EQ(report.sequence_missing(), 0u);
   EXPECT_NEAR(report.queue_wait.max_s, 1.9, 1e-6);
-  EXPECT_TRUE(report.warrants_warning());
+  EXPECT_FALSE(report.warrants_warning()) << "nothing lost: the stall is counted, the line is INFO";
 }
 
 // A stall long enough to overflow the keep-last queue: 10 Hz, depth 10, the executor
@@ -710,7 +710,7 @@ TEST(IngestStats, SystemClockStepsDoNotMakeStallsOrGaps)
 // A forward step of the system clock AFTER a cloud's receipt and before its callback
 // cannot be told from a wait: that cloud's wait reads the step. Under a 10 Hz
 // sonar (callback gaps 0.1 s, under the threshold) no stall; under a 1 Hz sonar
-// (callback gaps 1 s) one false stall, a WARN for that window. This documents what
+// (callback gaps 1 s) one false stall, printed in that window's line. This documents what
 // the code does, not what it should do.
 TEST(IngestStats, SystemClockStepForwardAfterReceiptReadsAsAWait)
 {
@@ -740,7 +740,7 @@ TEST(IngestStats, SystemClockStepForwardAfterReceiptReadsAsAWait)
   EXPECT_NEAR(one_hz.queue_wait.max_s, 10.001, 1e-6);
   EXPECT_NEAR(one_hz.max_callback_gap_s, 1.0, 1e-9) << "the steady clock did not step";
   EXPECT_EQ(one_hz.stalls, 1u) << "one false stall";
-  EXPECT_TRUE(one_hz.warrants_warning());
+  EXPECT_FALSE(one_hz.warrants_warning()) << "a false stall is printed but is no WARN";
 }
 
 // take() closes the window: counters restart, but the per-source cursors carry

@@ -103,7 +103,9 @@ std::size_t IngestReport::dropped() const
 
 bool IngestReport::warrants_warning() const
 {
-  if (sequence_missing() > 0 || dropped() > 0 || stalls > 0) {
+  // A stall with nothing lost is counted in the line but does not make it a WARN
+  // (owner's decision, cube_bathymetry#188): a WARN every window teaches nobody.
+  if (sequence_missing() > 0 || dropped() > 0) {
     return true;
   }
   for (const auto & s : sources) {

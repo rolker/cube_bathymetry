@@ -143,7 +143,8 @@ sensor mount under a dynamic vessel pose is decided by the vessel pose.
 
 Every `ingest_report_interval` the node logs one `Soundings ingest over ...` line (WARN when
 clouds were missing by publisher sequence, dropped by the node, or estimated missing from stamp
-gaps on a source without sequence numbers, or when the executor stalled; INFO otherwise). No
+gaps on a source without sequence numbers; INFO otherwise, also when the executor stalled
+and nothing was lost: stalls are counted in the line). No
 line is printed for a window in which no cloud arrived and only the periodic timers ran
 (`save`, `catalog`, `refresh_drain`, `disk_serve`): an idle node is silent, and the line comes
 back with the first cloud.
@@ -181,7 +182,10 @@ back with the first cloud.
   produced; a quarter or more of the clouds lost at random, which is under-counted (the gaps
   reach 8 of 16 by chance and are re-learned as the cadence: simulated at 10 Hz, 30 % loss is
   estimated at about half the clouds lost and 40 % at about a quarter, though the line still
-  WARNs nearly every window without sequence numbers); and,
+  WARNs nearly every window without sequence numbers); a single lost cloud when the stamps
+  jitter (its interval is 2 periods against a cut of 1.8: simulated at 10 Hz, one lost cloud is
+  always seen at a jitter of 0.05 of the period, about 4 times in 5 at 0.1 and under half the
+  time at 0.2; two or more lost together are seen); and,
   for about 48 intervals after the ping rate speeds up, a hole shorter than 1.8 old periods.
   Only sequence numbers count those.
 - **queue wait**: from middleware receipt to the callback, which is the backlog in time;
@@ -207,7 +211,7 @@ back with the first cloud.
   back of that clock between receipt and callback reads as no wait; a step forward there adds
   the step to that cloud's wait, so for that window the queue wait max and `~N of depth` read
   the step, and when that callback gap is over 0.5 s (a sonar at 2 Hz or slower, or the first
-  cloud after a pause) it counts as one executor stall (one WARN). The callback gaps and the
+  cloud after a pause) it counts as one executor stall. The callback gaps and the
   report window are on this host's steady clock, which a clock step does not move.
 - after `||`, the publish side: each phase that ran on the executor (`publish`, `ca_grid`,
   `tiles`, `evict`, and the `save`, `catalog`, `refresh_drain` and `disk_serve` timers) with
