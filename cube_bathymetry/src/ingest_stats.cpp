@@ -395,9 +395,15 @@ std::string formatIngestReport(
   std::ostringstream out;
   const double rate = report.window_s > 0.0 ?
     static_cast<double>(report.received) / report.window_s : 0.0;
+  // No source with sequence numbers (Cyclone DDS): the exact count is unknown,
+  // not zero.
+  const bool any_sequence = std::any_of(
+    report.sources.begin(), report.sources.end(),
+    [](const SourceReport & s) {return s.has_sequence;});
   out << "Soundings ingest over " << fixed(report.window_s, 1) << " s: " <<
     report.received << " msgs (" << fixed(rate, 1) << "/s); missing by publisher seq " <<
-    report.sequence_missing() << ", dropped by the node " << report.dropped() <<
+    (any_sequence ? std::to_string(report.sequence_missing()) : std::string("n/a")) <<
+    ", dropped by the node " << report.dropped() <<
     ", est. missing by stamp gaps " <<
     report.stamp_estimated_missing() << "; queue wait max " << ms(report.queue_wait.max_s) <<
     " ms mean " << ms(report.queue_wait.mean()) << " ms (~" <<

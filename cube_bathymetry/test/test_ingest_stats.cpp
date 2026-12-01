@@ -167,8 +167,10 @@ TEST(IngestStats, NoSequenceMeansNoSequenceClaim)
   EXPECT_FALSE(sourceIn(report, "a").has_sequence);
   EXPECT_FALSE(sourceIn(report, "b").has_sequence);
   EXPECT_EQ(report.sequence_missing(), 0u);
-  EXPECT_NE(cube::formatIngestReport(report, 5, {}, {}).find("seq missing n/a"),
-    std::string::npos);
+  const std::string line = cube::formatIngestReport(report, 5, {}, {});
+  EXPECT_NE(line.find("seq missing n/a"), std::string::npos) << line;
+  EXPECT_NE(line.find("missing by publisher seq n/a,"), std::string::npos)
+    << "not an exact 0: " << line;
 }
 
 // A steady 10 Hz source with one 0.3 s hole: one gap, two messages estimated missing.
@@ -839,6 +841,7 @@ TEST(IngestStats, FormatNamesSourcesAndPhases)
   std::map<std::string, std::size_t> counters{{"grid_jobs_coalesced", 2}};
   const std::string line =
     cube::formatIngestReport(stats.take(kT0 + 2 * kSecond), 200, phases, counters);
+  EXPECT_NE(line.find("missing by publisher seq 1,"), std::string::npos) << line;
   EXPECT_NE(line.find("bluefin/mbes: 10 msgs, seq missing 0"), std::string::npos) << line;
   EXPECT_NE(line.find("redfish/mbes: 10 msgs, seq missing 1 (+1 out of order)"),
     std::string::npos) << line;
