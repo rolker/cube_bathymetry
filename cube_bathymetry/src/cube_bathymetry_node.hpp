@@ -3118,8 +3118,9 @@ private:
         when.str() << ": it is older than the oldest sample of a transform in its chain "
         "(the tf buffer keeps " << history_s << " s per transform), so there is no pose "
         "for it and the latest one would misplace it (" << pings_dropped_older_than_tf_history_ <<
-        " dropped so far). Either the node is falling behind the soundings stream, or "
-        "the cloud predates the first pose received (start-up).");
+        " dropped so far). Causes: the node falling behind the soundings stream; the "
+        "sonar host's clock running behind the pose host's (check time sync if every "
+        "cloud is dropped); or a cloud that predates the first pose received (start-up).");
       return;
     }
 

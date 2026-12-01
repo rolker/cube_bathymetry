@@ -122,6 +122,10 @@ outside one transform's history while still inside another's. The node decides p
 transform (tf2 reports which side the stamp missed), not from the age against the latest
 common time. Such a cloud waited too long (a deep queue behind a long stall), or predates
 the first pose received at start-up (tf2 cannot tell the two apart; neither has a pose).
+**Clock skew** gives the same result: if the sonar host's clock runs behind the pose
+host's by more than the buffer's length, every cloud is stamped before the pose history
+and every cloud is dropped, where the old fallback placed them with the latest pose. A
+WARN on every cloud with a steady "s before the latest transform" points at time sync.
 The latest pose would put it where the vessel is now, with today's heading and attitude,
 and those soundings would stay in the sheet, the draft store and `grid` until a reset, so
 it is **dropped and counted**: a WARN, throttled to one per 5 s, names how far behind the
