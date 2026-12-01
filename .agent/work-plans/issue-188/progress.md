@@ -306,7 +306,7 @@ CI: `ROS 2 Jazzy (industrial_ci)` passed in 11m22s at 9164346 (run 46552510937),
 Owner decisions at the publish checkpoint stand (not findings): `soundings_queue_depth` defaults to 100; the start-up drop stands; the follow-up is #189. The one suggestion is still present at the head (`README.md` lines 133-134 read "A WARN on every cloud with a steady ..."); the owner decided it is fixed in the first round after CI.
 
 ### Findings
-- [ ] (suggestion, Local Review (Pre-Push) @ `7880bbc`, covers head via bookkeeping) README says "A WARN on every cloud" where the WARN is throttled to one per 5 s two lines later; say "a steady WARN" — `README.md:134`
+- [x] (suggestion, Local Review (Pre-Push) @ `7880bbc`, covers head via bookkeeping) README says "A WARN on every cloud" where the WARN is throttled to one per 5 s two lines later; say "a steady WARN" — `README.md:134`
 
 ### False positives
 None.
