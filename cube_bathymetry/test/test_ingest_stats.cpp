@@ -26,7 +26,9 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
+#include <iostream>
 #include <map>
 #include <set>
 #include <string>
@@ -615,4 +617,45 @@ TEST(IngestStats, IdleWindowIsOnlyTimers)
   // A source that went quiet still appears in the next window, with 0 msgs: idle.
   const auto quiet = stats.take(kT0 + 90 * kSecond);
   EXPECT_TRUE(cube::ingestWindowIsIdle(quiet, phases, no_counters, timers));
+}
+
+// Cost of record() on the ping path, not asserted: 4 sources at 10 Hz each, every
+// source's 64-interval median window already full, numbered, with a receipt time.
+// The median is taken on every call (a copy and nth_element over 64 intervals).
+TEST(IngestStats, RecordCostMeasurement)
+{
+  cube::IngestStats stats;
+  const std::vector<std::string> names = {"bluefin/mbes", "redfish/mbes", "bat/mbes", "orca/mbes"};
+  std::vector<cube::IngestSample> samples;
+  for (const auto & name : names) {
+    samples.push_back(sample(name, 0.0, 1, name + "/publisher-gid-16"));
+  }
+  constexpr std::size_t kCalls = 100000;
+  auto feed = [&stats, &samples](std::size_t i) {
+      cube::IngestSample & s = samples[i % samples.size()];
+      const std::size_t n = i / samples.size();
+      // Jittered 10 Hz stamps so the median window holds distinct values.
+      s.stamp_s = 0.1 * static_cast<double>(n) + 0.001 * static_cast<double>(n % 7);
+      s.now_s = s.stamp_s + 0.05;
+      s.sequence = n + 1;
+      s.callback_ns = kT0 + static_cast<std::int64_t>(i) * 25000000LL;
+      s.received_ns = s.callback_ns - 1000000LL;
+      stats.record(s);
+    };
+  std::size_t i = 0;
+  for (; i < 4 * 80; ++i) {   // warm up: fill every median window
+    feed(i);
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  for (std::size_t k = 0; k < kCalls; ++k, ++i) {
+    feed(i);
+  }
+  const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const double ns_per_call = 1e9 * secs / static_cast<double>(kCalls);
+  std::cout << "[ cost     ] IngestStats::record: " << ns_per_call << " ns/call (" << kCalls <<
+    " calls over " << names.size() << " sources in " << secs << " s)\n";
+  RecordProperty("ns_per_record", std::to_string(ns_per_call));
+  const auto report = stats.take(kT0 + static_cast<std::int64_t>(i) * 25000000LL);
+  EXPECT_EQ(report.received, kCalls + 4 * 80);
+  EXPECT_EQ(report.sequence_missing(), 0u);
 }
