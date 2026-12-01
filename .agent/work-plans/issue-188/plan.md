@@ -1,116 +1,126 @@
-# Plan (part 3 of 5): Field import: cube_bathymetry (2026-10-23), grid window, soundings queue, ingest report, publish thread, coverage reset gate and drying rule
+# Plan (parts 4 and 5 of 5): Field import: cube_bathymetry (2026-10-23), grid window, soundings queue, ingest report, publish thread, coverage reset gate and drying rule
 
 ## Issue
 
-https://github.com/rolker/cube_bathymetry/issues/188  (Part of #188; parts 1 and 2 are merged as #190 and #191; follow-ups live in #189)
+https://github.com/rolker/cube_bathymetry/issues/188  (Part of #188; parts 1 to 3 are merged as #190, #191, #192; follow-ups live in #189)
 
 ## Context
 
-Part 3 is field commit `7913170` (`publish_thread`, 2026-10-22, 8 files, +1422 -48: `coalescing_worker.h`, `grid_projection.*`, `cube_bathymetry_node.hpp`, `test_grid_window.cpp`, new `test_publish_worker.cpp`, README, CMakeLists). It was written fast for the demo and has had no review. `cube_bathymetry` runs on vessels and its `grid` output is the collision-avoidance window; this commit adds a second thread to it. Parts 4 (`31aea50`, `f874ba2`) and 5 (`fef36ef`, `ff47b98`) follow. Settled: `git merge --no-ff 7913170` (hash kept), one pull request to `jazzy` saying `Part of #188`, records ride in it, follow-ups one logical change per commit, not patched for Rolling.
+Both parts are in the `coverage_assessment` package, which scores how much of a survey area the CUBE grids cover (`area_covered`, `area_meeting_standard`) and is what an operator reads as "area covered". The field commits are the last four of the field `jazzy`, unreviewed demo code:
 
-What the commit does: after the window selection and the per-tile snapshots (`snapshotTile`, on the ingest thread, because `GeoGrid::values()` flushes CUBE's median queues), the projection, GridMap fill, `toMessage` and the send of `grid` and `~/tiles` run in `runGridPublishJob`, on a `CoalescingWorker` thread when `publish_thread` is true (one waiting job, newer merged into it) or inline when false. The quantized `~/coverage_tiles` push, the tracker and catalog bookkeeping stay on the ingest thread. Phases `ca_grid` and `tiles` are replaced by `snapshot`, `coverage_push`, `handoff` (ingest thread) and `ca_build_send`, `tiles_build_send`, `worker_wait` (worker or inline); counters `grid_jobs_merged`, `grid_jobs_dropped`.
+- Part 4: `31aea50` (node, test, CMakeLists, package.xml; +381 -7) and `f874ba2` (README and AGENTS docs). A defect fix: grids queued before a `~/reset` folded the old run back in (373,602 cells, 0 right after the reset, 367,507 ten seconds later, 2026-10-23 08:37).
+- Part 5: `fef36ef` (assessor, node log text, 2 test files; +191 -42) and `ff47b98` (docs). A RULE CHANGE in scoring.
+
+Settled: `git merge --no-ff` with hashes kept. The four are the last commits of the branch, so merging `f874ba2` brings part 4 and merging `ff47b98` brings everything. Pull request(s) to `jazzy` saying `Part of #188` (`Closes #188` on the last one only if the owner says so). Records ride in the pull request, follow-ups are separate commits, no Rolling patching, what is left alone goes to #189. One pull request or two is the owner's choice at the plan checkpoint: the sections below are written so either works (two: part 4 first, then part 5 from the new `jazzy`).
 
 ## Approach
 
-How to fetch: the field clone is `/tmp/claude-1000/-home-roland-project11/42151452-c5e7-474d-8f77-e1082cca8d23/scratchpad/import/cube_bathymetry.git` (ref `gitcloud/jazzy`). In the worktree: `git fetch <that path> refs/remotes/gitcloud/jazzy:refs/tmp/field`, `git merge --no-ff 7913170`, `git update-ref -d refs/tmp/field`. No remote is added. If the clone is gone, re-create it as part 2's plan says.
+How to fetch: in the worktree, `git fetch /tmp/claude-1000/-home-roland-project11/42151452-c5e7-474d-8f77-e1082cca8d23/scratchpad/import/cube_bathymetry.git refs/remotes/gitcloud/jazzy:refs/tmp/field`, merge by hash, `git update-ref -d refs/tmp/field`. No remote is added. The implementer writes the merge commit message with the conflicts and resolutions.
 
-1. **Merge.** Trial `git merge-tree --write-tree HEAD 7913170` (HEAD `2b193d3`, merge base `e73ad6a`): THREE files conflict (`README.md`, `cube_bathymetry_node.hpp`, `test_grid_window.cpp`); `CMakeLists.txt` auto-merges, and `coalescing_worker.h`, `grid_projection.*` and `test_publish_worker.cpp` were not touched by parts 1 and 2. Keep both sides in each, intended resolution:
-   - `cube_bathymetry/src/cube_bathymetry_node.hpp`, two small include hunks: (a) HEAD `build_fingerprint.h` against field `coalescing_worker.h`: keep both, in include order (`build_fingerprint.h`, `coalescing_worker.h`); (b) HEAD `<cstdint>`, `<functional>` against field `<cstdarg>`, `<cstdio>`, `<cstring>`, `<iostream>`: keep all six, alphabetical. The body auto-merges (the worker edits `publishBounded`, `adoptSession`, `on_deactivate`, `releaseConfiguredEntities`, `on_configure`; parts 1 and 2 edited `pingCallback`, the subscription, the timers); the implementer re-reads the auto-merged regions, see (3).
-   - `cube_bathymetry/test/test_grid_window.cpp`, three hunks, all "both sides added": (a) includes near line 38: keep both; (b) at about line 740 HEAD's `DroppedCloudsShowInTheIngestReport` against the field's `TheIngestReportIsLogged` and its `namespace {` opening: keep both tests, HEAD's first, the shared test-body lines (publisher wait loop) belong to whichever test is last, so the implementer must re-split the shared tail by hand and confirm each test has its own publisher setup; (c) about line 914 the same split continued. Result must compile and keep the file's test count = part 2's 23 plus the field's new tests; check the field's anonymous `namespace` is closed and does not swallow part 2's `TEST_F`s.
-   - `README.md`, one hunk (about lines 193 to 264): HEAD's reviewed wording of the report bullets (callback busy and executor stalls, the rmw bullet, per source, the clock sentences) against the field's older bullets plus its new text. Keep HEAD's bullets (the reviewed ones), replace HEAD's `after ||` bullet by the field's phase list (thread-by-thread), keep HEAD's sentence "`callback busy` includes `publish` and `evict`", then the field's new section `### The grid publish worker (publish_thread)` with its table row. The table row stays under the table (no blank line). Fix the default wording after the owner's decision (4).
-   - `cube_bathymetry/CMakeLists.txt` merges clean (`test_publish_worker` after `test_ingest_stats`); confirm.
-   - Remove markers (`grep -n '^<<<<<<<\|^=======\|^>>>>>>>'`), then `git diff HEAD --stat` must equal the field commit's file list with no extra files.
-2. **IngestStats and PhaseTimings after this commit (answer in the follow-ups, with code references).**
-   - `IngestStats::record`, `recordDropped`, `recordCallbackDuration` and `take` all stay on the executor thread (`soundingsCallback`, `pingCallback`, the report timer); the worker calls none of them (`runGridPublishJob` touches only `phase_timings_`, `last_ca_log_ns_`, `last_publish_error_log_ns_`). Confirm by grep over `runGridPublishJob`. This keeps part 2's single-thread rule true; record it as a comment on `IngestStats`.
-   - `PhaseTimings` is now fed from two threads (the worker's `worker_wait`, `ca_build_send`, `tiles_build_send`) and drained by `logIngestReport` with two lock takes (`takeDurations`, then `takeCounters`; also in `on_activate`). A worker `add` or `count` between the two puts a phase and its counter in different windows. Follow-up commit: one `PhaseTimings::take()` returning both under one lock, used at both sites; test in `test_ingest_stats.cpp`.
-   - `ingestWindowIsIdle` treats any phase not in `timer_phases_` as traffic: a job that finishes after the last cloud of a window prints a report line with no clouds. Decide: harmless noise, or leave worker phases out of the idle test (the worker only runs after a cloud, so cloud count and `grid_jobs_*` already cover it).
-   - What the report line names: `publish` (whole cycle on the ingest thread, includes `snapshot`, `coverage_push`, `handoff`), `evict`, timers on the ingest thread; `ca_build_send`, `tiles_build_send`, `worker_wait` on the worker (or inline). README text and the `callback busy includes publish and evict` sentence must say which is which, and that worker phases do not add to `callback busy`.
-   - Intra-process delivery leaves the rmw fields (`publication_sequence_number`, `received_timestamp`) uninitialised: `soundingsCallback` reads them unconditionally. The worker does not change the subscription, but it is the first part where composing the node (intra-process) is plausible. Follow-up commit: check `info.from_intra_process()` and skip the rmw-derived samples (no sequence, no queue wait) or state in the README that the node must not be composed with intra-process comms. Test: a `rclcpp::MessageInfo` with `from_intra_process` set.
-   - Stale-cloud guard (part 1): `pingCallback`, `lookupForPing`, `decidePingTransform` are unchanged by the field commit. The worker never calls tf (`map_from_earth` is computed by `currentMapFromEarth` on the ingest thread in `publishBounded` and copied into the job) and never touches the sheet, tracker, catalog or `GeoMapSheet::lastUpdateTime` (read as `sheetStampNs()` on the ingest thread). Verify by reading `runGridPublishJob`, `snapshotsToGridMap` (no statics, no globals) and `mergeGridPublishJobs`.
-3. **Thread safety of the worker: questions the implementer and both reviewers answer with `file:line`, not from the commit message.**
-   - What does the worker read and write? Job members only; `phase_timings_` (mutex), two atomics, `job.logger` (copy), the two publisher `shared_ptr` copies. Is `GridPublishJob`'s `snapshot` truly immutable after `snapshotTile` (it is `shared_ptr<const>`; does anything hold a non-const alias)?
-   - `throttleDue`: the compare-exchange loses to a concurrent caller and then logs nothing; acceptable? It also replaces `RCLCPP_INFO_STREAM_THROTTLE` on the node clock with the steady clock (a behaviour change under `use_sim_time`, small, to state in the PR).
-   - Publishers from two threads: `grid_publisher_` and `tiles_publisher_` are published only by the worker when `publish_thread` is true and only inline otherwise; `~/coverage_tiles`, the catalog and the sonar tile publisher stay on the executor. Confirm no publisher has both threads as publishers, and what rclcpp guarantees if one did (publish is not documented as safe against a concurrent deactivate of a `LifecyclePublisher`).
-   - Deactivate: `on_deactivate` calls `quiescePublishWorker()` first (drops the waiting job, waits for the running one) and only then the base class deactivates the publishers. Can the executor thread submit between `quiesce()` and the base call (it is the executor thread itself, so no)? Can a publish timer or a late `pingCallback` run in INACTIVE and submit (`pingCallback` returns when not ACTIVE; `publishBounded` callers)? A job that was running when deactivate began still publishes on a still-active publisher, which is intended; is a job that publishes after `quiesce` returned possible?
-   - Cleanup and shutdown: `releaseConfiguredEntities()` resets `publish_worker_` (joins) before `grid_publisher_.reset()`; `on_shutdown` from ACTIVE goes only through it (no `on_deactivate`): does the join wait for a running job to finish a 5 MB send, and for how long can that hold shutdown? Does a failed `on_configure` (ScopeExit calls only `clearBackscatterAndGainState`) leave the worker thread running until the next configure or the destructor? Is a retry's `publish_worker_.reset()` before `make_unique` enough?
-   - Reset services: `adoptSession` calls `quiescePublishWorker()` before the swap; is that on the executor thread, and does the reset path that takes the `FreshSession` ever reach the sheet from the worker? Is the prime (a blocking disk read) still safe, with the worker idle?
-   - Destruction order: `~CubeBathymetry` resets the worker; `publish_worker_` is declared after `phase_timings_` and the atomics; any member the job runner uses declared after it? Is `this` captured in the worker's lambda valid at every stop (`CoalescingWorker::stop` joins; `~CoalescingWorker` calls `stop`)?
-   - `CoalescingWorker`: `quiesce` while `stopping_`; `submit` after `stop` counts a drop and returns false (the caller then reads that as "not merged"; fine); `catch (...)` hides a failure unseen except for the `failed_` counter, which nothing reports: print it in the ingest report or log once.
-   - Under load: at most the running job, the waiting job and the ingest thread's snapshots are alive; bound the memory (12 bytes per finite cell, four tiles at demo size is about 10 MB per job).
-   - ThreadSanitizer: see (5); the commit says two races inside uninstrumented libtf2; confirm those are `pingCallback`'s lookup against the TF listener thread, as on part 1's code, and not new.
-4. **Owner decision at the plan checkpoint: the default of `publish_thread`.**
-   - Option A, default `true` (as the field machines run): the field commit and the demo's `demo_params.yaml` (`publish_thread: true`, `soundings_queue_depth: 200`) agree; the code path that runs on the vessels is the one the demo exercised for 65 h. Every deployment, including ones whose launch files never heard of the parameter, gets a second thread and the new lifecycle paths on the grid that avoids collisions, from the first run after the merge, and the demo report says it did not prevent loss at large grids (30,916 soundings lost once a publish took about 0.5 s; the snapshot, about 280 ms, and the coverage push, about 240 ms, stay on the ingest thread).
-   - Option B, default `false`: the old single-thread behaviour (bit-identical messages per the commit's test) remains the default; a launch file or parameter file that wants the thread sets `publish_thread: true`. The demo already sets it explicitly, so nothing in the demo changes. Costs: whoever relied on the field default must add one line.
-   - What I found about boat launch files: the field `unh_marine_simulation` sets `publish_thread: true` and `soundings_queue_depth: 200` in `marine_simulation/config/demo_params.yaml` (line 150) and asserts it in `test_demo_boats_launch.py:844`. `~/project11/rolling` (and the scratch clones of camp, unh_marine_autonomy, unh_marine_navigation) carry no other `publish_thread` setting; the boats' own configuration (bizzyboat, izzyboat) is not in any checkout I could search, so I cannot say whether they set it. The owner knows; if the boats do not set it, option A silently turns the thread on for them.
-   - Recommendation: B, default `false`, with the demo (already explicit) and any boat that wants it setting `true`. Reasons: the thread did not fix the problem it was written for; it adds lifecycle and threading risk to vessel code with no field evidence on water beyond the demo; the part 1 default change (queue depth 100) is already a behaviour change for every deployment in this series; switching a default later is a one-line change and merging first with `false` costs nothing. If the owner wants A, the review answers in (3) must all be settled and the TSAN run clean. The README, `thread_desc.description` and the `declareOnce` default change with the decision (one commit: "publish_thread defaults to false", test `PublishThreadDefaultsAndIsReadOnly` updated).
-5. **Follow-up commits** (one change each; the review may add more): `PhaseTimings::take()` (2); the intra-process guard (2); idle-window rule for worker phases if chosen (2); the `publish_thread` default if B (4); report `failed_` and the dropped jobs if the review finds them hidden; defects the review finds, with tests.
-6. **Records and pull request.** `plan.md` and `progress.md` ride in the pull request, which targets `jazzy`, says `Part of #188`, lists `7913170`, the three conflict resolutions, the follow-up commits and a level-2 `## Decision summary` with the `publish_thread` choice.
+### 1. The merge (checked with `git merge-tree --write-tree HEAD <hash>`; HEAD `1e091d7`, merge base `7913170`)
+
+- Merging `f874ba2` and merging `ff47b98` report the same single conflict: `coverage_assessment/package.xml`. `README.md`, `AGENTS.md`, `coverage_assessment/CMakeLists.txt`, `coverage_assessment_node.hpp` and `test_coverage_assessment_node.cpp` auto-merge (they were touched by #182 on `jazzy`, in other places).
+- `package.xml`, one hunk after `launch_testing_ros`: field adds `<test_depend>lifecycle_msgs</test_depend>` and `<test_depend>rosgraph_msgs</test_depend>`; HEAD (#182) removed the `lifecycle_msgs` test_depend because it is now a `<depend>` (line 34). Resolution: drop the field's `lifecycle_msgs` line (already a `<depend>`; keeping both would declare it twice), keep the `rosgraph_msgs` test_depend with its comment. Result: `rclpy`, `rcutils`, `rosgraph_msgs` as test depends, no markers.
+- Check after merge: no markers (`grep -n '^<<<<<<<\|^=======\|^>>>>>>>'`); `git diff HEAD --stat` lists only files the four field commits touch (for `31aea50` and `f874ba2`: the four `coverage_assessment` files, the two READMEs; for part 5 also `coverage_assessor.h/.cpp`, `test_coverage_assessor.cpp`, `AGENTS.md`) and nothing else; the `coverage_assessment/CMakeLists.txt` `find_package(rosgraph_msgs REQUIRED)` and link line sit inside `if(BUILD_TESTING)` and do not collide with #182's explicit `find_package` list (read the merged file; #182 declared the packages the package includes, and `rosgraph_msgs` is a test-only include of `/clock`).
+
+### 2. Part 4: the reset gate (`31aea50`, `f874ba2`)
+
+How it decides "from before a reset" (read from the commit, to be confirmed by the implementer in the merged code):
+- `resetSession` stores the node clock's `now()` as each source's `reset_gate_ns` (zero when the clock reads 0, i.e. sim time before `/clock` starts: no gate). `onGrid` calls `ignoredByResetGate` before conversion: a grid whose `header.stamp` is earlier than the gate is dropped and counted in `stats_.grids_before_reset` (in the 10 s "Holding ..." status line) and logged per source, throttled (INFO; WARN if more than 60 s before the reset).
+- The stamp is the CUBE's `sheetStampNs()`, the header stamp of the latest soundings message that changed the sheet (`map.setTimestamp(job.ca_stamp_ns)`, `cube_bathymetry_node.hpp:1694,1922`), so it is sensor time, not build time. It is compared with the scorer's node clock.
+- The gate clears on the first grid of that source stamped at or after it (assumes one publisher's grids arrive in order), on a node clock that reads earlier than the gate (WARN: sim restart), and on `configure` (new `SourceState`). A zero stamp is never gated and never clears the gate. A reset while inactive arms the gate too.
+
+Questions the implementer answers from the merged code (with `file:line`) and reviewers re-check:
+1. **Legitimate grid dropped, and for how long.** The gate drops by sensor stamp, not arrival. If the scorer is reset and the CUBE is not (or the CUBE is idle after its reset), every CUBE grid carries the old stamp until a soundings message changes the sheet, so the source is ignored for as long as the boat is not pinging (stationary, in transit with the sonar off); `area_covered` reads 0 while the CUBE holds data, then, on the first fresh ping, the whole resident window returns at once (the CUBE resends all resident tiles, per the commit's comment). The commit's docs say "reset the CUBE first". Decide: acceptable and documented (the reset order is the contract), or a README sentence plus a status-line figure of the age of the newest ignored grid. Answer by test: a CUBE grid with an old stamp after a scorer-only reset (not in the field tests).
+2. **Clock domain and sim time.** Stamps (sensor clock) against `get_clock()->now()` (system clock, or `/clock` under `use_sim_time`). A source on another clock (bag replay without sim time, a host with skewed time) is ignored until a stamp passes the gate; the 60 s WARN is the only sign. The test with `/clock` set back covers only "node clock earlier than the gate". Not caught (stated in the docs): a clock set back before the reset. State what the operator sees in each case.
+3. **A reset while grids are in flight from several boats or sources.** The gate is per source, set to one `now()` for all sources in one loop; the first grid at or after the gate clears only that source. Check: a source that is slow to send (one boat, 5 MB grids over a link) keeps its gate until it sends; an in-flight old grid from source B cannot clear source A's gate (separate `SourceState`); the order assumption (grids in order per publisher, reliable depth 10) holds for QoS reliable only; confirm the subscription QoS in the code.
+4. **A grid stamped in the future, or zero.** A future-stamped grid is at or after the gate, so it clears the gate at once and every old grid behind it passes; the reset logs a WARN only when the source's latest stamp is already ahead. A zero stamp passes and does not clear. Both are by design in the commit; confirm each is covered by a test (zero: `WithoutAResetStampsAreNotJudged...`; future: none, so add one or record it as a gap).
+5. **A publisher restart.** A restarted CUBE (new process, stamps still on the same clock) sends fresh stamps and clears the gate; a restarted CUBE after a clock reset is the clock-set-back case. Check there is no per-publisher identity (the gate does not look at publisher GID).
+6. **What the operator sees.** The reset service answer says "a grid stamped before the reset is ignored until each source sends a newer one"; the status line counts ignored grids; INFO/WARN per source. Is there anything on `coverage_assessment` itself that distinguishes "reset, waiting for data" from "no data"? Answer from the code.
+7. **The new dependency.** `rosgraph_msgs` as `test_depend` and `find_package(rosgraph_msgs REQUIRED)` inside `if(BUILD_TESTING)`: confirm it is test-only (a build with `-DBUILD_TESTING=OFF` must not require it), that the `package.xml` and the CMake agree, and that CI's Jazzy image has the package (it ships with ROS core).
+8. **Test coverage of each**: queued-before-reset race; zero and unreset stamps; inactive and reconfigure; `/clock` set back; `setTimestamp` to `header.stamp` contract. Missing, to be added as follow-up commits or listed in #189: scorer-only reset (item 1), future stamp (item 4), two sources with one gate clearing (item 3), a reset with gate and `max_held_cells` latch together.
+9. The default stays as the field has it (gate always on, no parameter); the plan does not add one. The owner can ask for a parameter at the checkpoint.
+
+Follow-up commits (separate): README sentence for item 1 if the owner wants it, the missing tests above. Everything else goes to #189.
+
+### 3. Part 5: the drying rule (`fef36ef`, `ff47b98`). The OWNER decides at the checkpoint.
+
+Old rule (before `fef36ef`, `coverage_assessor.cpp`): depth = `h_surface - elevation`; a source covers a cell only when `depth` is finite and `>= 0`; a cell whose depth is below `-kNegativeDepthMargin` (1 m) is "above surface", counted and WARNed but not covered; the standard is judged at the raw depth.
+New rule: a source covers a cell whenever its elevation is finite, whatever the sign of the depth; the standard is judged at `max(depth, 0)` (a cell above the surface gets the allowance `a`, the strictest, fail closed, cited to IHO S-44 6.1.0 3.2.2); the tie between equal uncertainties uses that judged depth; the above-surface count and WARN stay, the WARN now says those cells count as covered.
+
+What changes in the outputs: `area_covered`, `area_unique` and every per-source `area_covered` no longer fall when the tide falls (the demo lost about 0.5 percentage points at each low water); `area_meeting_standard` can rise for dried cells (judged at depth 0 instead of a negative depth, where `sqrt(a^2 + (b*d)^2)` was larger than `a`, so it can also fall for a marginal cell); `meets_standard` in `coverage_grid` follows. `area_covered` therefore now means "surveyed seabed whatever the tide", not "surveyed seabed under water at this moment". A wrong sign, datum or stale tide now inflates coverage instead of deflating it; the 1 m WARN is the only guard.
+
+Dependents of the meaning: the `marine_interfaces` message comments `CoverageAssessment.msg` (lines 17 to 24 and 49) and `CoverageContribution.msg` (lines 8 to 11 and 30) still say "finite depth >= 0" (unh_marine_autonomy repository, a different repository: a separate issue and pull request there, not part of this plan); `docs/interfaces.md` in that repository; this repository's `README.md` and `coverage_assessment/README.md` (the field docs `ff47b98` already rewrite the latter and AGENTS.md, and say the node departs from the message comments until they change); consumers of the topic: the demo package's `demo_perspective.py` and `demo_manager.yaml` (`marine_simulation` in unh_marine_simulation) read `area_covered` for the 70 % auto reset, so a rule change moves when the demo resets. The demo report (not read here) calls the design open.
+
+The two old tests that asserted the old rule and were rewritten: `WaterSurfaceShiftChangesTheVerdict` (at surface -3 it asserted `area_covered == 0`; now 100, still failing the standard at depth 0: allowance 0.5 below uncertainty 0.6) and `NegativeDepthIsNotCoveredAndCellsBelowMinusOneAreCounted` (asserted covered 30, columns 5 to 7 only; renamed `NegativeDepthIsCovered...` and now asserts 80, columns 0 to 7); a third, `NegativeDepthOutsideThePolygonIsNotCounted`, changes its covered expectation 0 to 16. Four new tests cover a falling tide, the depth-0 allowance, a dried/submerged tie and unique/per-source credit.
+
+Options:
+A. Take the rule as the field has it. The field machines can fast-forward from GitHub `jazzy`; the meaning of `area_covered` changes on every consumer, and the message comments contradict the code until the unh_marine_autonomy follow-up lands (the field docs say so).
+B. Take the commits but keep the old rule as the default behind a parameter (for example `drying_counts_as_covered`, default false). The field machines would then differ in behaviour from the field branch unless they set the parameter, and the branches diverge in code (the field code has no parameter), so a fast-forward on the field machines is not possible without a later commit on the field side. New code, new tests, and not reviewed by the field.
+C. Do not import part 5 now. GitHub `jazzy` and the field branch diverge: `fef36ef` and `ff47b98` would exist only on the field branch, and every later field commit on top of them stays unmergeable by fast-forward until resolved (revert, or import later). Part 4 can still be merged by hash alone: `f874ba2` is an ancestor of the part-5 commits, so GitHub keeps the prefix property and the field machines can fast-forward to a later merge of part 5.
+Recommendation: A, with the unh_marine_autonomy comment change filed now as a separate issue and the pull request's description stating the meaning change, because the owner's lead decided the rule on 2026-10-23, fast-forward for the field machines is kept, and a parameter (B) would keep a rule the field decided against. If the owner will not decide yet, C is safe for correctness, and part 4 stands alone. Whichever is chosen, the checkpoint records it.
+
+### 4. Verification
+
+- Jazzy cannot be built on this machine (Rolling only); CI's Jazzy job is the Jazzy check, and the pull request waits for it (part 3's CI built the whole package set).
+- On Rolling here (checked 2026-12-01 on the current `jazzy`-based branch, before the merge): `coverage_assessment` builds and its tests are registered (15, of which 7 lint). Nothing blocks it: it does not depend on Nav2. Command, in the package worktree, using a build base in the session scratchpad so the worktree stays clean: `cd <package_worktree>/sensors_ws && source ../env.sh && colcon build --symlink-install --packages-select coverage_assessment --build-base <scratchpad>/b/build --install-base <scratchpad>/b/install --allow-overriding coverage_assessment` (28 s; the Rolling `tf2_ros` header deprecation warnings are expected, not part of this change). Then `cd <scratchpad>/b/build/coverage_assessment && ctest -R test_coverage_assessor` (0.07 s, passes now). The node tests (`ctest -R test_coverage_assessment_node`, timeout 300 s) are the reset-gate tests and need `rosgraph_msgs` from Rolling, which is there. `<package_worktree>/build.sh` and `test.sh` do the same into `sensors_ws/build` (both missing today; do not leave them untracked). Run after the merge for part 4 (the new gate tests) and again for part 5 (`test_coverage_assessor`: 34 cases). Remove the scratch build afterwards.
+- A failure outside the new gate and drying tests is reported in the pull request, not fixed here (no Rolling patching).
+- Expect an uncrustify, cpplint and xmllint run on the new code; `pre-commit run --all-files` before pushing.
+
+### 5. Note: the later merge of `jazzy` into `rolling` (not work for this plan)
+
+`origin/rolling` is 64 commits ahead and `jazzy` 128 ahead (merge base `f3ca1e3`). `rolling` has 8 commits of its own in `coverage_assessment` (#182 Rolling port: `tf2` `.hpp` includes, `grid_map_core` target link, TF listener on the node's own thread, the test `InertWaitable`, the `/tf` subscription test, the `package.xml` declared packages). Expect conflicts in `coverage_assessment_node.hpp` (the listener construction and includes near the area the gate edits), `test_coverage_assessment_node.cpp` (Harness construction, includes), `CMakeLists.txt` and `package.xml` (the `find_package` and test depends). The part 5 assessor files have no Rolling-side changes and merge clean. The 8 field commits of parts 1 to 5 arrive on `rolling` with the merge; no Rolling patching in this issue.
 
 ## Files to Change
 
 | File | Change |
-|---|---|
-| `cube_bathymetry/include/cube_bathymetry/coalescing_worker.h`, `grid_projection.h`, `cube_bathymetry/src/grid_projection.cpp`, `cube_bathymetry/test/test_publish_worker.cpp` | new or changed by the merge, unchanged unless the review finds a defect |
-| `cube_bathymetry/src/cube_bathymetry_node.hpp` | merge (includes conflict, worker, job, `publishBounded` split, lifecycle quiesce points); follow-ups: one `take()`, intra-process guard, default |
-| `cube_bathymetry/include/cube_bathymetry/ingest_stats.h`, `cube_bathymetry/src/ingest_stats.cpp`, `cube_bathymetry/test/test_ingest_stats.cpp` | follow-up: `PhaseTimings::take()`, idle rule, intra-process guard, tests |
-| `cube_bathymetry/test/test_grid_window.cpp` | merge (three conflict hunks); follow-up tests |
-| `README.md` | merge (report bullets, worker section); wording for the owner's decision and the guard |
-| `cube_bathymetry/CMakeLists.txt` | merge, clean (`test_publish_worker`) |
-| `.agent/work-plans/issue-188/` | this plan and progress records |
+|------|--------|
+| `coverage_assessment/package.xml` | merge conflict: keep `rosgraph_msgs` test_depend, drop the duplicate `lifecycle_msgs` |
+| `coverage_assessment/CMakeLists.txt`, `src/coverage_assessment_node.hpp`, `test/test_coverage_assessment_node.cpp`, `README.md`, `AGENTS.md`, `coverage_assessment/README.md` | from `31aea50`, `f874ba2` (part 4) |
+| `coverage_assessment/include/coverage_assessment/coverage_assessor.h`, `src/coverage_assessor.cpp`, node log text, `test/test_coverage_assessor.cpp`, READMEs, `AGENTS.md` | from `fef36ef`, `ff47b98` (part 5) |
+| follow-up commits | the tests listed under part 4 item 8; a README line for item 1 if the owner wants it |
 
 ## Prior Art
 
-Nothing new is built. The field commit's `CoalescingWorker` is a single-slot latest-wins hand-off (a mailbox) with a dedicated thread, the pattern the standard library gives (`std::thread`, mutex, condition variable); the alternative of a second callback group on a `MultiThreadedExecutor` was rejected by the commit (the callback-group audit in `test_node_lifecycle` pins one default group) and is not revisited. Taken: the field code as written. Rejected: cherry-picking, patching for Rolling, moving `values()` to the worker (it mutates CUBE's queues). Part 2's `IngestStats` and `PhaseTimings` are reused.
+The field commits themselves, and `resetSession` as #167 left it (no gate). Nothing new is built; the older rule is in `marine_interfaces` message comments and in the README the field commits rewrite. IHO S-44 6.1.0 3.2.2 is the field's cited basis for depth 0; the plan did not check that standard text (the field's citation is taken as stated and flagged for the reviewer).
 
 ## Serves
 
-Goals file: none registered for the project. In practice the vessel `grid` collision-avoidance window (never publish a grid of an inactive node or an old session; do not lose soundings); design document: none.
+The project's goal of a trustworthy coverage figure for an operator; no design document named for this package beyond the README (`coverage_assessment/README.md`, *Starting a fresh assessment between runs* and *Rasterising and judging*).
 
 ## Design Picture
 
-No change to a design document (the project has none). The README carries the threading description and is checked in step 1.
+Part 5 changes what a published field means (the contract in `marine_interfaces`); the owning design text is that message's comments in unh_marine_autonomy (separate repository). Part 4 changes no contract, only the README's reset section.
 
 ## Principles Self-Check
 
 | Principle | Consideration |
 |---|---|
-| Only what's needed | Follow-ups are the three the part 2 notes ask for plus review findings; larger redesigns (a status topic for the worker's failures, moving the snapshot off the ingest thread) go to #189 or new issues. |
-| Keep one current design | README, `thread_desc`, the `IngestStats` and `PhaseTimings` header comments are edited with the code. |
-| A change is not done until its consequences are updated | Default decision touches the parameter, README, the lifecycle test and the PR text together. |
-| Review of vessel code | Every safety question in (3) is answered with a code reference by implementer and reviewers; the commit message is not evidence. |
+| A change is reviewed, not just merged | Both parts are unreviewed demo code; the questions above are the review checklist, and CI's Jazzy job is the compile check |
+| Fail closed | Part 4 drops a grid when unsure (a loss of coverage reads as less covered); part 5 judges dried cells at the strictest allowance but counts them covered, which can read more covered when the tide data is wrong |
+| Decisions are the owner's | The drying rule is laid out as options A to C, recommendation A |
 
 ## ADR Compliance
 
 | ADR | Triggered | How addressed |
 |---|---|---|
-| ADR-0013 progress entries | Yes | `## Plan Authored` entry; later entries per phase. |
-| ADR-0002 worktree isolation | Yes | Work stays in the issue worktree; the temporary ref is deleted. |
+| ADR-0013 (progress records) | Yes | Plan Authored entry; records ride in the pull request |
 
 ## Consequences
 
 | If we change... | Also update... | Included in plan? |
 |---|---|---|
-| `publish_thread` default | README row, parameter description, `test_grid_window` default test, demo `demo_params.yaml` (already explicit) | Yes (README, code, test); the demo file is another repository, noted in the PR |
-| `PhaseTimings` drain | `logIngestReport`, `on_activate`, `test_ingest_stats` | Yes |
-| report phase names | README phase list; parts 4 and 5 do not read them | Yes |
-
-## Verification
-
-Jazzy cannot be built on this machine (Ubuntu 26.04, ROS 2 Rolling only); CI's Jazzy job on the pull request is the Jazzy check, and `jazzy` has no branch protection, so the host checks CI before merging (CI state noted in `port-handoff.md` if merged with `--no-wait`).
-- Rolling, in `<package_worktree>/sensors_ws/build/cube_bathymetry` after `source <package_worktree>/env.sh`: `make -j4 cube_bathymetry_node test_node_lifecycle test_ingest_stats test_publish_worker test_grid_window`. `test_grid_window` builds on Rolling only with `(*helper_)` in the `StaticTransformBroadcaster` construction: do it on a scratchpad copy, build, run with `ROS_DOMAIN_ID=87`, restore the file, never commit it. Run `test_publish_worker`, `test_ingest_stats`, `ROS_DOMAIN_ID=87 ./test_node_lifecycle`. Run `ament_uncrustify` and `ament_cpplint` on touched files.
-- ThreadSanitizer: a separate scratch build directory (never the real `sensors_ws/build`): `colcon`-free, `cmake -S <package_worktree>/sensors_ws/src/cube_bathymetry/cube_bathymetry -B <scratchpad>/tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1" -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread` with the same environment; build `test_publish_worker` (its link target is `cube_bathymetry_node_link`, so the package's libraries are instrumented too) and run it under `setarch -R` (the commit does) with `TSAN_OPTIONS=halt_on_error=0`; then `test_grid_window` (scratch copy) the same way, expecting at most the two reports inside `libtf2`. Suppress libtf2 by a suppressions file only after reading each report; any report naming `CoalescingWorker`, `runGridPublishJob`, `PhaseTimings` or a snapshot is a finding. Remove the scratch build directory afterwards.
-- Not covered by any of this: Jazzy compile, a real rmw, a multi-hour run with a growing grid.
-
-## Out of Scope (goes to #189)
-
-Moving the snapshot or the coverage push off the ingest thread (the demo's remaining stall); a status topic or diagnostics message for worker failures; making `IngestStats` thread-safe; unbounded source and publisher maps (already there); a thread pool or per-tile jobs; the Rolling port of `test_grid_window`.
+| the meaning of `area_covered` | `marine_interfaces` message comments and `docs/interfaces.md` (unh_marine_autonomy) | No: a separate issue and pull request in that repository |
+| the meaning of `area_covered` | demo 70 % auto reset threshold (unh_marine_simulation) | No: note in the pull request |
+| the reset gate | `reset_cube_nodes.sh` order (CUBE first, then the scorer) | Already so in the field docs; verify the script's order |
 
 ## Open Questions
 
-- Owner, at this checkpoint: `publish_thread` default `true` (A) or `false` (B)? Recommended: B.
-- Owner: do the boats (bizzyboat, izzyboat) set `publish_thread` in their own parameter files? Not visible from any checkout.
-- Owner: is a worker phase alone in a window worth an INFO line (item 2), or silent as before?
+- Owner: one pull request or two for parts 4 and 5.
+- Owner: drying rule, options A, B or C (recommendation A).
+- Owner: item 1 of part 4 (a scorer-only reset ignoring a CUBE that has not pinged since): accept as documented, or add the README sentence and a status figure.
+- Whether the last pull request says `Closes #188`.
 
 ## Estimated Scope
 
-Single pull request: the field commit with three small conflicts, about three follow-up commits (take, intra-process guard, default), plus review findings.
+One or two pull requests (merge by hash, a package.xml conflict, a few follow-up tests and docs).
