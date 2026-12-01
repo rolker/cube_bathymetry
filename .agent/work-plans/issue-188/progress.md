@@ -641,3 +641,74 @@ Part 2, pull request #191. CI's Jazzy job passed on the pushed head (55 of 55 te
 **Plan**: `.agent/work-plans/issue-188/plan.md` at `d3aaded`
 
 Part 3 of 5 (`7913170`, publish worker thread). Merge by `git merge --no-ff 7913170`: three conflicts (README.md report bullets, cube_bathymetry_node.hpp includes, test_grid_window.cpp three hunks), all keep-both; CMakeLists merges clean. Follow-ups planned: one `PhaseTimings::take()`, an intra-process guard, the idle-window rule; thread-safety stated as questions with code references, not asserted; ThreadSanitizer build in a scratch directory. Owner decision: `publish_thread` default, A `true` (field) or B `false` (recommended); no boat launch file is visible in any checkout, the demo's already sets it explicitly.
+
+## Plan Review
+**Status**: complete
+**When**: 2026-12-01 12:35 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: needs-work
+
+**Issue**: #188 — Field import: cube_bathymetry (2026-10-23), grid window, soundings queue, ingest report, publish thread, coverage reset gate and drying rule
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `d3aaded` (part 3, field `7913170`)
+**Branch**: `feature/issue-188`
+
+### Evaluation
+
+| Dimension | Verdict | Notes |
+|---|---|---|
+| Scope | Good | One field commit, three conflicting files, a few follow-ups. Two of the planned follow-ups are refinements, not safety fixes (findings 5, 6); one needed test is missing (finding 3). |
+| Issue alignment | Good | Part 3 of the owner's five-part split. Merge, target, records and no Rolling patching are settled. |
+| File targeting | Needs work | Trial `git merge-tree --write-tree HEAD 7913170` (merge base `e73ad6a`) reproduces three conflicting files, and CMakeLists merges clean. But `cube_bathymetry_node.hpp` has ONE conflict hunk, not two: hunk (b) of the plan (`<cstdint>`, `<functional>` against `<cstdarg>`, `<cstdio>`, `<cstring>`, `<iostream>`) is in `test_grid_window.cpp` near line 38, which the plan lists separately as that file's hunk (a). `test_node_lifecycle.cpp` is not listed, but it is where the lifecycle-with-a-job-in-flight tests belong (finding 3). |
+| Consequences | Needs work | The default change misses `PublishThread.ResetLeavesTheWorkerIdle` (finding 4). The deactivate drop changes `~/tiles` (finding 1). |
+| Principle alignment | Needs work | "Test what breaks": no planned test puts a job in flight across deactivate, cleanup, shutdown from ACTIVE, reset or destruction, and the TSAN run cannot see what is not run (findings 3, 7). Serves: "Goals file: none registered for the project. In practice the vessel `grid` collision-avoidance window (never publish a grid of an inactive node or an old session; do not lose soundings); design document: none." Acceptable for a project with no goals file. |
+| ADR compliance | Good | ADR-0013 entries and ADR-0002 worktree. Nothing else triggered. |
+| ROS conventions | Good | Every ROS callback stays in the one default group on the `SingleThreadedExecutor`. The worker is a plain `std::thread` that publishes on two `LifecyclePublisher`s only it uses in thread mode. Publishing from a non-executor thread is supported by rclcpp/rmw. |
+
+### Thread-safety questions checked against the code (merged tree, trial merge)
+
+- What the worker touches: `runGridPublishJob` reads only the job and writes `phase_timings_` (`add` only, never `count`: `worker_wait`, `ca_build_send`, `tiles_build_send`) and the two throttle atomics. `IngestStats` is untouched, so part 2's single-thread rule holds. `TileValuesSnapshot` is built in `snapshotTile` as a non-const `make_shared` and returned as `shared_ptr<const>`. No non-const alias survives the function. `snapshotsToGridMap` and `projectCellCenter` have no statics, and `marine_autonomy/gggs/*.h` has no mutable statics.
+- Publishers: in merged `cube_bathymetry_node.hpp`, `grid_publisher_->publish` and `tiles_publisher_->publish` appear only in `runGridPublishJob`. `publishBounded()` has one caller, `pingCallback`, which returns when not ACTIVE. No publisher is published from both threads.
+- `throttleDue`: in thread mode only the worker calls it, and inline only the executor does, so two threads never contend. The compare-exchange question is moot. The `use_sim_time` behaviour change from `RCLCPP_INFO_STREAM_THROTTLE` is real and belongs in the PR text, as the plan says.
+- Lifecycle: `on_deactivate` quiesces first. On the executor thread nothing can submit before the base class deactivates the publishers. `releaseConfiguredEntities` resets the worker before the publishers. `on_shutdown` from ACTIVE runs `flushForStop()` then `releaseConfiguredEntities()`, and its join waits for at most one running job (the waiting job is dropped). `grid` is reliable, depth 10, so the join can wait for one blocked 5 MB send. A failed `on_configure` leaves an idle thread that nothing can feed, because the node is not ACTIVE. The next configure's `publish_worker_.reset()`, `on_shutdown` from UNCONFIGURED or the destructor ends it, which is enough. `~CubeBathymetry` resets the worker in its body, before any member is destroyed. The lambda's `this` is valid at every join.
+- Intra-process: `soundingsCallback` does read the uninitialised `rmw_message_info_t` fields under intra-process delivery (rclcpp zeroes only `publisher_gid` and sets `from_intra_process`). But this node cannot be composed today: no `RCLCPP_COMPONENTS_REGISTER_NODE`, and `main` uses `make_shared<CubeBathymetry>()` with default `NodeOptions`, so intra-process is off (finding 6).
+
+### Findings
+
+1. **[Consequences] should-fix (small)** — `on_deactivate`'s `quiescePublishWorker()` DROPS the waiting job. That job's `~/tiles` entries belong to tiles whose publish-dirty flag `publishDirtyTiles` has already cleared on the ingest thread, so their latest `~/tiles` state is never sent until the tile changes again. The inline path (`publish_thread` false) loses nothing here, which contradicts the commit's "no tile's latest state is lost" and "same messages". At deactivate the publishers are still active when the quiesce runs, so there is no need to drop. Either add a `drain()` (wait until nothing waits and nothing runs; `submit` comes only from the executor, which is the caller) for `on_deactivate`, keeping `quiesce()` (drop) for `adoptSession` and `stop()` for cleanup and shutdown, or say in the README that a deactivate can lose the last cycle's `~/tiles`. Test: a waiting job at deactivate is published before the transition returns.
+2. **[Approach] should-fix (question list gap)** — The lifecycle questions in (3) omit the stop that vessels actually use. SIGINT/SIGTERM from `ros2 launch` makes `spinUntilStopped` return with no transition, then `flushForStop()`, then `rclcpp::shutdown()` in `main`, and only after that does `~CubeBathymetry` join the worker. A job running or waiting at that point publishes on a shut-down context. That is probably a caught `RCLError` and an ERROR line ("Could not build or send the grid") at stop, not a crash, but the plan does not ask it. Add the question. The likely fix is one line: stop the worker in `spinUntilStopped` (or `flushForStop`) after the executor returns and before `main`'s `rclcpp::shutdown()`.
+3. **[Principle: Test what breaks] must-fix** — No planned or existing test holds a job in flight across a transition. The field's `test_publish_worker` tests `CoalescingWorker` with fake jobs. In `test_grid_window`, `ResetLeavesTheWorkerIdle` submits one small job that has almost certainly finished before the reset, and the bit-identical test deactivates after spinning. So the questions in (3) can only be answered by reading the code, and TSAN (finding 7) will not exercise them either. Add a test-only hook through `CubeBathymetryTestAccess`, for example a latch the job runner waits on, so a job is RUNNING (and a second one WAITING) during: deactivate (and nothing on `grid` after it returns), cleanup, shutdown from ACTIVE, `~/reset` (no grid of the old session after it), and node destruction. Put them in `test_node_lifecycle` or `test_grid_window` with `publish_thread: true` set explicitly, and run them under the TSAN build. This is the one addition the vessel-safety argument needs.
+4. **[Consequences] must-fix if the default becomes false** — `PublishThread.ResetLeavesTheWorkerIdle` relies on the default and does not set `publish_thread`, and `publishWorkerIdle` returns `!n.publish_worker_ || idle()`. Under option B it therefore passes vacuously on the inline path. It must set `publish_thread: true`. The test the plan names to update is actually called `DefaultsToTheWorkerAndIsReadOnly`, not `PublishThreadDefaultsAndIsReadOnly`. Under B, also check every other node-level test that is meant to cover the worker.
+5. **[Scope] defer to #189** — The `PhaseTimings::take()` follow-up rests on a false premise. The worker never calls `count()`: `grid_jobs_merged` and `grid_jobs_dropped` are counted on the executor thread in `dispatchGridPublishJob` and `quiescePublishWorker`. A worker `add()` between `takeDurations()` and `takeCounters()` only moves that duration to the next window, which any phase straddling a window boundary already does. Nothing is unsafe. Drop it from this PR, or keep it as a note in #189.
+6. **[Scope] defer to #189 (or one README/code sentence)** — The intra-process guard covers a configuration that cannot occur: the node is not a registered component and `main` uses default `NodeOptions`. The claim that part 3 makes composition "plausible" does not hold, because the worker changes nothing about the subscription. It is a pre-existing part 2 latent defect. If it is kept, note that under intra-process `publisher_gid` is also zero, so every intra-process source collapses into one publisher key, not only that the sequence and receipt time are garbage.
+7. **[Verification] should-fix (plan text)** — TSAN against an uninstrumented ROS install is workable for what the plan uses it for. libstdc++'s thread, mutex and condition variable go through intercepted pthread calls, and this package's code and the header-inlined rclcpp templates are instrumented. Fix and state the following:
+   - (a) `CMAKE_BUILD_TYPE=RelWithDebInfo` appends `-O2`, which overrides the `-O1` in `CMAKE_CXX_FLAGS`. Use `CMAKE_BUILD_TYPE=None` or put the flags in `CMAKE_CXX_FLAGS_RELWITHDEBINFO`.
+   - (b) What it will NOT show:
+     - any race on an interleaving the tests never produce, which is every lifecycle-with-job-in-flight case until finding 3's tests exist;
+     - races wholly inside rclcpp, rmw or DDS;
+     - ordering defects that are not data races. A grid published after deactivate is fully mutex-ordered, so TSAN is silent on it.
+     - Jazzy, since the run is on Rolling.
+   - (c) Expect possible false positives where an uninstrumented library synchronises through its own atomics, for example `shared_ptr` refcounts released inside rclcpp or DDS. These come in addition to the two libtf2 reports, so read each report before suppressing it.
+8. **[Approach] minor** — `CoalescingWorker::failed_` counts only non-`std::exception` throws, because `runGridPublishJob` catches `std::exception` itself and logs it, throttled. Reporting `failed_` is therefore close to dead weight. The cheap and useful part is to put `grid_jobs_dropped` (already counted) and a count of grid send errors in the ingest report. Any status topic goes to #189, as the plan says.
+
+### Summary
+
+The plan's thread-safety reading of `7913170` checks out against the code: the worker touches only its job, the mutex-guarded phase timings and two atomics, no publisher is shared across threads, and every lifecycle exit joins or quiesces before the publishers go. It is not ready as written. The SIGINT stop path is missing from the questions, a deactivate silently drops the last `~/tiles` cycle in thread mode only, and nothing tests a transition with a job in flight, so neither the review answers nor the TSAN run can show those paths are safe. Two planned follow-ups (`PhaseTimings::take()`, the intra-process guard) are refinements for #189, not fixes. The node.hpp conflict description needs a one-line correction.
+
+### Recommended Actions
+
+- [ ] Correct the conflict list: node.hpp has one include hunk, and the standard-header hunk belongs to `test_grid_window.cpp` (File targeting).
+- [ ] Decide drain-or-document for the waiting job at deactivate, with a test (finding 1).
+- [ ] Add the SIGINT/`spinUntilStopped` question and stop the worker before `rclcpp::shutdown()` (finding 2).
+- [ ] Add the job-in-flight lifecycle tests with `publish_thread: true` and run them under TSAN (finding 3).
+- [ ] If B: set `publish_thread: true` in `ResetLeavesTheWorkerIdle` and fix the test name (finding 4).
+- [ ] Move `PhaseTimings::take()` and the intra-process guard to #189 (findings 5, 6).
+- [ ] Fix the TSAN optimisation flag and state what TSAN cannot show (finding 7).
+- [ ] Report `grid_jobs_dropped` and the send-error count rather than `failed_` (finding 8).
+
+### Note for the owner's `publish_thread` decision (not a finding)
+
+B (default `false`) is defensible for vessel code: the thread did not fix the loss it was written for, the inline path is the reviewed behaviour, and the demo sets `true` explicitly (`demo_params.yaml`, asserted at `test_demo_boats_launch.py:844`), so nothing on GitHub that I found assumes the default.
+
+The cost is that CI then exercises the worker only in tests that set it explicitly: the bit-identical test, the default/read-only test once updated, and the tests of findings 3 and 4. Every other `test_node_lifecycle` and `test_grid_window` case would run inline only, while the demo, and any boat that copies its parameters, runs the thread. With A, every existing lifecycle test would also cover creating and joining the worker.
+
+So under B the explicit-`true` lifecycle tests of finding 3 are what keep the field configuration covered. Whether the boats' own parameter files set it is not visible from any checkout, as the plan says.
