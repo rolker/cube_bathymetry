@@ -464,3 +464,20 @@ The trial merge reproduces exactly as planned and all four resolutions, includin
 **Decision**: proceed
 
 Asked: "Proceed to implementation with these as directions: clouds dropped by the guard or unreadable are shown in the report and make it a warning (F2, F5); a stall counts only when messages were actually waiting, and the time-stamp heuristic alone does not warn where sequence numbers exist (F3); an idle node prints no line (F4); the cost is measured (F6)?" Owner's answer: "Proceed as described (Recommended)". The six findings of the plan review are quoted in the implement handoff as directions; each behaviour choice is restated for him at the publish checkpoint.
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-01 08:43 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Branch**: feature/issue-188 at `39c7429`
+
+Part 2 only: field commit `e73ad6a` (soundings drop/lag report).
+
+- `e5af199` merge `--no-ff e73ad6a` (field hash kept); four keep-both conflicts resolved as planned (CMake test block; `node.hpp` part 1's `PingTransform`/`lookupForPing`/`decidePingTransform` then the field's `secondsSince` ... `logIngestReport`; both `test_grid_window.cpp` hunks; README, with the `ingest_report_interval` row moved under `soundings_queue_depth`). Subscription still `SensorDataQoS().keep_last(soundings_queue_depth_)` with the `(UniquePtr, const rclcpp::MessageInfo &)` callback; part 1's guard, counter and WARN untouched. Correction of fact to the plan: the field commit DOES edit `pingCallback` at its tail (`phase_timings_.add("publish"/"evict", ...)` around `publishBounded()`/`evictColdTiles()`), so `callback busy` includes publish and evict time.
+- `6076710` `IngestStats::recordDropped(source, IngestDropReason)`: the three whole-cloud returns in `pingCallback` (no transform, older than the tf history, unreadable) counted per source and reason, printed, and in the WARN condition (`IngestReport::warrants_warning`). Not counted, said in README: inactive-state clouds, per-point non-finite drops. Tests: `test_ingest_stats` and node test `DroppedCloudsShowInTheIngestReport`.
+- `0b537dd` stall false alarm: a callback gap over 0.5 s is a stall only when the cloud ending it had waited in the queue more than `kStallQueueWaitFraction` = 0.5 of the gap (fallback to the gap alone when `received_ns` is 0); the stamp-gap heuristic no longer WARNs on its own for a source with sequence numbers. Seven tests.
+- `4274998` idle node prints no line: `cube::ingestWindowIsIdle` (no cloud, no counter, only `timedCallback` phases). Test.
+- `7fe5a16` `record()` cost measurement: about 210 ns/call (100k calls, 4 sources, full 64-interval windows), so the median is not cached.
+- `449e469` review defect: sequence cursors were per source, but a publisher numbers across frame_ids; a bag replay (one publisher, every boat) reported false exact losses as WARN (21 for 0 lost in the test). Now per publisher across sources. Test.
+- `39c7429` README: age carries host clock offset; `callback busy` includes publish and evict.
+- Rolling local checks: `test_ingest_stats` 29 passed, `test_node_lifecycle` 68 passed, scratch `test_grid_window` (Rolling one-line fix, not committed) 23 passed; `ament_uncrustify`, `ament_cpplint` clean. Jazzy CI is the gate.
