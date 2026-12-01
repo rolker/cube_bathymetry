@@ -36,6 +36,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -83,6 +84,23 @@ struct CubeBathymetryTestAccess
   static std::uint64_t pingsDroppedOlderThanTfHistory(const CubeBathymetry & n)
   {
     return n.pings_dropped_older_than_tf_history_;
+  }
+  static tf2_ros::Buffer & tfBuffer(CubeBathymetry & n)
+  {
+    return *n.tf_buffer_;
+  }
+  // lookupForPing's decision with a test-supplied lookup; "found", "older" or "none".
+  template<typename Lookup>
+  static std::string decidePingTransform(
+    Lookup && lookup, const rclcpp::Time & stamp, geometry_msgs::msg::TransformStamped & out)
+  {
+    double behind_s = 0.0;
+    switch (CubeBathymetry::decidePingTransform(lookup, stamp, out, behind_s)) {
+      case CubeBathymetry::PingTransform::kFound: return "found";
+      case CubeBathymetry::PingTransform::kOlderThanHistory: return "older";
+      case CubeBathymetry::PingTransform::kNone: return "none";
+    }
+    return "?";
   }
 };
 
@@ -550,6 +568,74 @@ TEST_F(GridWindow, CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain)
 
   deliver("dyn_sonar", kLonA, 1018.0);  // after dyn_odom's newest: forward, fallback kept
   EXPECT_EQ(droppedOld(), 1u) << "a newer cloud keeps the latest-transform fallback";
+}
+
+// The race between lookupForPing's two lookups, replayed deterministically: the
+// listener thread can add a pose sample newer than the stamp after the lookup at
+// the stamp failed forward and before the latest-transform lookup. The test's lookup
+// adds that sample at exactly that point. The cloud is then interpolable, so it is
+// found at its own stamp, not dropped as older than the history. The two cases
+// after it show the retry does not rescue a cloud that has no pose.
+TEST_F(GridWindow, PoseArrivingBetweenTheLookupsIsNotMistakenForAnOldCloud)
+{
+  publishFrames();
+  startNode({});
+  tf2_ros::Buffer & buffer = CubeBathymetryTestAccess::tfBuffer(*node_);
+  auto at = [](double t_s) {
+      return rclcpp::Time(static_cast<int64_t>(t_s * 1e9), RCL_SYSTEM_TIME);
+    };
+  auto addPose = [&](const std::string & frame, double t_s) {
+      auto tf = frameAt(frame, kLat, kLonA);
+      tf.header.stamp = at(t_s);
+      CubeBathymetryTestAccess::addTransform(*node_, tf);
+    };
+  int calls = 0;
+  std::string frame;
+  rclcpp::Time stamp;
+  std::function<void()> on_first_failure;
+  auto lookup = [&](bool latest) -> geometry_msgs::msg::TransformStamped {
+      ++calls;
+      try {
+        return latest ?
+               buffer.lookupTransform("earth", frame, tf2::TimePointZero) :
+               buffer.lookupTransform("earth", frame, stamp);
+      } catch (const tf2::TransformException &) {
+        if (calls == 1 && on_first_failure) {
+          on_first_failure();
+        }
+        throw;
+      }
+    };
+  geometry_msgs::msg::TransformStamped out;
+
+  // Poses at 1000..1002, cloud at 1002.5: forward; the 1003 sample lands before
+  // the second lookup.
+  for (double t = 1000.0; t <= 1002.0 + 1e-6; t += 1.0) {
+    addPose("dyn_race", t);
+  }
+  frame = "dyn_race";
+  stamp = at(1002.5);
+  on_first_failure = [&]() {addPose("dyn_race", 1003.0);};
+  EXPECT_EQ(CubeBathymetryTestAccess::decidePingTransform(lookup, stamp, out), "found");
+  EXPECT_EQ(calls, 3) << "stamp (forward), latest (1003), stamp again (interpolated)";
+  EXPECT_EQ(rclcpp::Time(out.header.stamp).nanoseconds(), stamp.nanoseconds())
+    << "the cloud is placed with the transform at its own stamp, not the latest";
+
+  // Backward on the first lookup (before the oldest of 1000..1003): dropped, no retry.
+  calls = 0;
+  on_first_failure = nullptr;
+  stamp = at(999.0);
+  EXPECT_EQ(CubeBathymetryTestAccess::decidePingTransform(lookup, stamp, out), "older");
+  EXPECT_EQ(calls, 2);
+
+  // One sample, after the stamp (NoData, not backward): the retry fails the same
+  // way and the cloud is dropped.
+  calls = 0;
+  addPose("dyn_single", 1000.0);
+  frame = "dyn_single";
+  stamp = at(999.5);
+  EXPECT_EQ(CubeBathymetryTestAccess::decidePingTransform(lookup, stamp, out), "older");
+  EXPECT_EQ(calls, 3);
 }
 
 // A chain of static transforms never extrapolates, so an old stamp is never dropped

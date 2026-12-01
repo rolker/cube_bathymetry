@@ -123,7 +123,10 @@ pose: tf2 keeps each transform for the buffer's length (tf2's default, 10 s) beh
 transform's own newest sample, so with transforms at different rates a cloud can be
 outside one transform's history while still inside another's. The node decides per
 transform (tf2 reports which side the stamp missed), not from the age against the latest
-common time. Such a cloud waited too long (a deep queue behind a long stall), or predates
+common time. A pose sample that the tf listener adds while a cloud is being decided
+(the stamp was newer than the pose a moment ago and is inside the history now) is not
+mistaken for an old cloud: the lookup at the stamp is tried once more and used if it
+succeeds. Such a cloud waited too long (a deep queue behind a long stall), or predates
 the first pose received at start-up (tf2 cannot tell the two apart; neither has a pose).
 **Clock skew** gives the same result: if the sonar host's clock runs behind the pose
 host's by more than the buffer's length, every cloud is stamped before the pose history

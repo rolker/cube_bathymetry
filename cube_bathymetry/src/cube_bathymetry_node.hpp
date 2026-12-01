@@ -3045,6 +3045,16 @@ private:
   ///    one edge and forward on another is caught either way: whichever tf2
   ///    meets first, the lookup at C then fails too (C is before that edge's
   ///    oldest sample), and the cloud is not placed.
+  ///  - The tf listener fills the buffer from its own thread, so a sample newer
+  ///    than the stamp can land between the two lookups: the stamp was forward
+  ///    on the first and is interpolable now, yet C is after it. So when the
+  ///    first failure was not backward and C is after the stamp, the lookup at
+  ///    the stamp is tried once more. Success: that transform, at the cloud's
+  ///    own stamp, is used. Backward: the stamp is before an edge's oldest
+  ///    sample, dropped. Any other failure (an edge still holding one sample,
+  ///    now after the stamp; the buffer cleared meanwhile): the rule above,
+  ///    dropped, since C is after the stamp. Only a lookup at the stamp, or the
+  ///    latest transform when C is before the stamp, is ever returned as found.
   ///
   /// tf2 cannot tell a sample pruned from the buffer (the node fell behind the
   /// stream, by up to the cache length on a fast edge) from one never received
@@ -3059,10 +3069,29 @@ private:
     const std::string & source, const rclcpp::Time & stamp,
     geometry_msgs::msg::TransformStamped & out, double & behind_s)
   {
+    return decidePingTransform(
+      [this, &source, &stamp](bool latest) {
+        return latest ?
+               tf_buffer_->lookupTransform("earth", source, tf2::TimePointZero) :
+               tf_buffer_->lookupTransform("earth", source, stamp);
+      },
+      stamp, out, behind_s);
+  }
+
+  /// lookupForPing's decision, with the lookup passed in so a test can change
+  /// the buffer between lookups. @p lookup (false) is earth <- source at
+  /// @p stamp, @p lookup (true) the latest transform (tf2::TimePointZero); each
+  /// returns the transform or throws tf2::TransformException. @p out is written
+  /// only when the result is kFound.
+  template<typename Lookup>
+  static PingTransform decidePingTransform(
+    Lookup && lookup, const rclcpp::Time & stamp,
+    geometry_msgs::msg::TransformStamped & out, double & behind_s)
+  {
     behind_s = std::numeric_limits<double>::quiet_NaN();
     bool backward = false;
     try {
-      out = tf_buffer_->lookupTransform("earth", source, stamp);
+      out = lookup(false);
       return PingTransform::kFound;
     } catch (const tf2::BackwardExtrapolationException &) {
       backward = true;
@@ -3071,17 +3100,28 @@ private:
     } catch (const tf2::TransformException &) {
       return PingTransform::kNone;
     }
+    geometry_msgs::msg::TransformStamped latest;
     bool have_latest = true;
     try {
-      out = tf_buffer_->lookupTransform("earth", source, tf2::TimePointZero);
+      latest = lookup(true);
     } catch (const tf2::TransformException &) {
       have_latest = false;
     }
     if (have_latest) {
       const std::int64_t behind_ns =
-        rclcpp::Time(out.header.stamp).nanoseconds() - stamp.nanoseconds();
+        rclcpp::Time(latest.header.stamp).nanoseconds() - stamp.nanoseconds();
       behind_s = static_cast<double>(behind_ns) * 1e-9;
       if (behind_ns > 0) {
+        if (!backward) {
+          // A sample newer than the stamp may have arrived since the first
+          // lookup (see the doc comment): try the stamp once more.
+          try {
+            out = lookup(false);
+            return PingTransform::kFound;
+          } catch (const tf2::TransformException &) {
+            // Backward, or still no sample at or before the stamp: dropped.
+          }
+        }
         backward = true;
       }
     }
@@ -3091,6 +3131,7 @@ private:
     if (!have_latest) {
       return PingTransform::kNone;
     }
+    out = latest;
     return PingTransform::kFound;
   }
 
