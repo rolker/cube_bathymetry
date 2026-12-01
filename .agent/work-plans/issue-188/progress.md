@@ -355,3 +355,24 @@ Codex ran alone (EXIT=0), given the title, URL and diff only. Its four findings,
 - [x] (known, owner decision) Codex must-fix 2: unresolved explicit `window_frame` projects the full resident set (Codex adds that far-apart tiles make a large dense allocation) — `cube_bathymetry/src/cube_bathymetry_node.hpp:1567`
 - [x] (known, #189) Codex must-fix 3: zero-stamped clouds bypass the guard and the publish cursor — `cube_bathymetry/src/cube_bathymetry_node.hpp:3150`
 - [x] (known, left to owner) Codex suggestion 4: `window_frame`/`grid_publish_interval` writable at runtime but read at configure — `cube_bathymetry/src/cube_bathymetry_node.hpp:428`
+
+## Integrated Review
+**Status**: complete
+**When**: 2026-11-30 20:59 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Reviews-read**: none
+
+**PR**: #190 at `4a7e336`
+**Sources**: 2 (Local Review @ `4a7e336`, cold read, cross-model only: codex; CI rollup). Outside reviewer: none; no hosted review and no conversation comment on the pull request, and Copilot was not requested because it answered today on another of the owner's pull requests that it could not review ("insufficient remaining quota").
+**Cross-source confirmations**: 0
+**CI**: all-pass
+
+CI: `ROS 2 Jazzy (industrial_ci)` passed in 13m10s at `4a7e336` (run 46555600563), confirmed with `gh pr checks 190`. The prior round's one suggestion (README "A WARN on every cloud") was fixed in `8abcfa7` and ticked; the Local Review (Pre-Push) @ `7880bbc` is stale for this head and its finding was already ruled on in the Integrated Review at `9164346`. Known and not a finding: Codex's memory-size angle on an unresolved explicit `window_frame` (two small patches 10 km apart project to roughly 800 MB of float layers at 1 m), which the owner may want to weigh; the full-resident-set fallback itself is an owner decision. Items already in #189 (no forward age limit on the latest-transform fallback, eviction gated by the publish interval, backward or future stamp jumps, zero-stamped clouds) are not re-listed.
+
+The one suggestion is valid: in `pingCallback` the `grid_publish_interval_s_` gate calls `publishBounded()`, which runs both `publishCaGrid` and `publishDirtyTiles` (the `~/tiles` publisher, node line 562), then `evictColdTiles()`; the README row (line 93) and the configure comment (node lines 419-423) say only `grid`. Left open for the owner: fix here or add to #189.
+
+### Findings
+- [ ] (suggestion, Local Review @ `4a7e336`) `grid_publish_interval` also gates `~/tiles` dirty-tile publication (`publishBounded` -> `publishDirtyTiles`) and eviction, but its README row and the configure comment describe only `grid`; say that it sets the `~/tiles` cadence too — `README.md:93`, `cube_bathymetry/src/cube_bathymetry_node.hpp:419`
+
+### False positives
+None.
