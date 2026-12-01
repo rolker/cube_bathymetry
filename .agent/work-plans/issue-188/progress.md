@@ -757,3 +757,42 @@ Part 3 only: field commit `7913170` (publish worker thread), with the plan as co
 ### Not done
 - Not in this pull request, as directed: `PhaseTimings::take()` and the intra-process guard (text for #189 given to the host). No grid send-error counter and `failed_` not reported (finding 8's optional part; errors are logged, throttled).
 - Jazzy not built here. Nothing pushed.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-01 13:08 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+
+**Branch**: feature/issue-188 at `c153b5c`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: +2113 lines, a new thread in vessel lifecycle code that publishes the collision-avoidance `grid`)
+**Must-fix**: 0 | **Suggestions**: 8
+**Round**: 4 (round 1 of part 3; the script counts parts 1 and 2's rounds on this branch) | **Ship**: recommended — no must-fix findings; the suggestions can be applied or tracked
+
+Part 3 (field commit `7913170` + `7db10a1`, `aac50f1`, `ce68269`, `d01b147`, `683907a`). Specialists: static analysis (cppcheck, clean), plan drift, Claude adversarial (fresh subagent), cross-model gemini and codex (both complete), and the lead's own read of `coalescing_worker.h` in full and every touched node path.
+
+### Findings
+- [ ] (suggestion) The `grid` is now handed off only after the whole `~/coverage_tiles` push of the cycle (`publishDirtyTiles`), in both modes; before, it was sent right after the window build. The collision-avoidance window goes out later by `coverage_push` (~240 ms in the demo), and an exception in the coverage pass now stops a prepared grid from being sent. Dispatch the `grid` part of the job right after `prepareCaGrid`, then the tiles (the merge already handles two submits) — `cube_bathymetry/src/cube_bathymetry_node.hpp:1815-1824`
+- [ ] (suggestion) The PublishInFlight "did not wait for the running job" timing assertions cannot fail: `elapsedS(start)` is read after the `OpenLater` scope, whose destructor joins its 300 ms sleeper. Take the time (or record the latch state) before that scope closes — `cube_bathymetry/test/test_grid_window.cpp:1071,1095,1121,1137,1155,1210`
+- [ ] (suggestion) `StopBySignalEndsTheWorkerBeforeSpinUntilStoppedReturns` hangs instead of failing if an ASSERT fails while job 1 is held: the local `node` is destroyed (joining the worker) before `TearDown` opens the latch; CI then sees a whole-binary timeout. Open the latch from a guard declared after `node` — `cube_bathymetry/test/test_grid_window.cpp:1189-1192`
+- [ ] (suggestion) `ResetLeavesTheWorkerIdle` cannot fail (`ping()` waits for the grid, so the job is done before the reset), and `mergeGridPublishJobs` on the real job type (newest grid wins, newest-per-index tiles) has no test: the equivalence test never merges — `cube_bathymetry/test/test_grid_window.cpp:919-931,882`
+- [ ] (suggestion) A `~/tiles` build/send exception drops that tile's GridMap after `publishDirtyTiles` has cleared its publish-dirty flag, so a tile with no new soundings stays stale on `~/tiles` (before, the exception ended the callback); non-`std::exception` throws are counted only in `CoalescingWorker::failed()`, which nothing reports — `cube_bathymetry/src/cube_bathymetry_node.hpp:1706-1724`, `coalescing_worker.h:164`
+- [ ] (suggestion) The waiting job's `tiles` map has no bound: while a running job is stuck (a reliable `grid` send at its blocking limit, say) every distinct changed tile's snapshot, evicted ones included, accumulates, and deactivate then drains all of it on the executor. Bounded today only by the send's blocking time; cap it or state the bound in the README — `cube_bathymetry/src/cube_bathymetry_node.hpp:1659-1661`
+- [ ] (suggestion) `CoalescingWorker` destroys the finished job (snapshots, possibly the last publisher reference) and the dropped waiting job with `mutex_` held, so `submit` on the soundings thread waits for those frees; and `stop()` joins outside the mutex, so two concurrent `stop()` calls would both join (no caller does today; say so in the header) — `cube_bathymetry/include/cube_bathymetry/coalescing_worker.h:118-130,157-176`
+- [ ] (suggestion) README lists `worker_wait` among the phases timed "on the publish worker (or inline)"; inline it is never recorded (`job.submitted` stays default) — `README.md:222-224`
+
+### Checked and fine (no finding)
+- Worker state machine: every wait has a predicate (spurious wake-ups harmless); `idle_` notified after each job and on exit; `drain` returns after `stop`; a throwing job is caught and clears `running_`; `thread_` declared last; `stop()` twice in sequence and from the worker thread are safe; only the executor submits, so `drain` at deactivate waits for at most two jobs.
+- Lifetimes: `~CubeBathymetry` resets the worker first; `releaseConfiguredEntities` ends it before the publishers; jobs own `shared_ptr<const>` snapshots built fresh and the publisher `shared_ptr`s; `phase_timings_` is mutexed, throttles atomic; the test hook is never written in production and is ordered by the worker mutex in tests.
+- Order and lifecycle: one FIFO worker, merges keep the newest window, nothing else publishes `grid`/`~/tiles`; deactivate drains before the base deactivates the publishers and `pingCallback` is gated on ACTIVE; reset quiesces before the swap; shutdown from ACTIVE, cleanup, a retried configure (old worker reset before the new one) and destruction all join; `spinUntilStopped` stops the worker on both paths, before the flush, no double stop.
+- Same messages: stamps come from sounding time and are taken after the snapshots as before; the sparse projection walks cells in the same order. The worker path and inline path send bit-identical `grid` and `~/tiles` (test, merge-free path).
+- Jazzy: `LifecyclePublisher::publish` checks an atomic `activated_` (`managed_entity.hpp:64` on `jazzy`); a publish on a shut-down context returns silently on `jazzy` too (`rclcpp/publisher.hpp:462-470` on the `jazzy` branch), and the intra-process `runtime_error` would be caught. Nothing newer than C++17 or Jazzy's rclcpp found.
+
+### Notes for the owner (not findings)
+- Default `true`: deactivate now blocks the executor until the running and waiting jobs are sent (at most two window builds plus sends; with a reliable `grid` (`QoS(10)`) each send is bounded by the rmw's blocking time). A lifecycle manager with a short transition timeout could see deactivate run long under load. The first suggestion (grid later by the coverage push) applies with the default on and off.
+
+### Verified
+- Rolling, build dir first on `LD_LIBRARY_PATH`: `make -j4 cube_bathymetry_node test_node_lifecycle test_ingest_stats test_publish_worker`; `test_ingest_stats` 40 passed, `ROS_DOMAIN_ID=87 test_node_lifecycle` 68 passed, `test_publish_worker` 10 passed; `test_grid_window` with the temporary `(*helper_)` change (reverted, `git status` clean) at `ROS_DOMAIN_ID=88`: 33 passed, all PublishThread/PublishInFlight included.
+- cppcheck (warning, performance) on the changed C++ files: clean.
+- Not run: ThreadSanitizer (not re-run; implementer's run relied on), Jazzy build, uncrustify/cpplint.
