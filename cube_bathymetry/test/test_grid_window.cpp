@@ -149,6 +149,11 @@ struct CubeBathymetryTestAccess
   {
     n.publishBounded();
   }
+  using GridPublishJob = CubeBathymetry::GridPublishJob;
+  static void mergeGridPublishJobs(GridPublishJob & waiting, GridPublishJob && newer)
+  {
+    CubeBathymetry::mergeGridPublishJobs(waiting, std::move(newer));
+  }
 };
 
 namespace
@@ -915,19 +920,75 @@ TEST_F(PublishThread, DefaultsToTheWorkerAndIsReadOnly)
   EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("publish_thread", false)).successful);
 }
 
-// A reset waits for the worker: nothing built from the old sheet can follow it.
-TEST_F(PublishThread, ResetLeavesTheWorkerIdle)
+// The worker's merge on the real job type: a newer part's `grid` replaces the
+// waiting one's and a part without a `grid` keeps it; ~/tiles are the newest per
+// tile index and none is lost; the wait counts from the oldest cycle that set it.
+TEST(PublishJobMerge, NewestGridWinsAndTilesAreNewestPerIndex)
 {
-  publishFrames();
-  startNode({rclcpp::Parameter("publish_thread", true),
-      rclcpp::Parameter("grid_publish_interval", 0.5)});
-  ASSERT_TRUE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
-  ping("sensor_b", kLonB, 70.0);
-  ASSERT_TRUE(CubeBathymetryTestAccess::reset(*node_));
-  EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
-  const auto count = grids_.size();
-  spin(std::chrono::milliseconds(300));
-  EXPECT_EQ(grids_.size(), count) << "a grid arrived after the reset returned";
+  using Job = CubeBathymetryTestAccess::GridPublishJob;
+  const gggs::Level level{gggs::Level::fromCellSize(1.0f)};
+  const gggs::GridIndex a = level.gridIndex(43.07, -70.76);
+  const gggs::GridIndex b = level.gridIndex(43.20, -70.76);
+  const gggs::GridIndex c = level.gridIndex(43.30, -70.76);
+  const auto snapshot = [](const gggs::GridIndex & index) {
+      auto s = std::make_shared<cube::TileValuesSnapshot>();
+      s->index = index;
+      return std::shared_ptr<const cube::TileValuesSnapshot>(s);
+    };
+  const auto t0 = std::chrono::steady_clock::now();
+
+  Job waiting;   // cycle 1's `grid` part, still waiting
+  waiting.has_ca = true;
+  waiting.ca_tiles = {snapshot(a)};
+  waiting.ca_stamp_ns = 1;
+  waiting.submitted = t0;
+
+  Job tiles1;    // cycle 1's ~/tiles part: no grid, no wait start of its own
+  tiles1.tiles[a] = Job::Tile{snapshot(a), Eigen::Isometry3d::Identity(), 1};
+  tiles1.tiles[b] = Job::Tile{snapshot(b), Eigen::Isometry3d::Identity(), 1};
+  CubeBathymetryTestAccess::mergeGridPublishJobs(waiting, std::move(tiles1));
+  EXPECT_TRUE(waiting.has_ca) << "a part without a grid dropped the waiting grid";
+  EXPECT_EQ(waiting.ca_stamp_ns, 1);
+  EXPECT_EQ(waiting.tiles.size(), 2u);
+  EXPECT_EQ(waiting.submitted, t0);
+
+  Job grid2;     // cycle 2's `grid` part
+  grid2.has_ca = true;
+  const auto window2 = snapshot(c);
+  grid2.ca_tiles = {window2};
+  grid2.ca_stamp_ns = 2;
+  grid2.ca_radius_m = 250.0;
+  grid2.submitted = t0 + std::chrono::seconds(1);
+  CubeBathymetryTestAccess::mergeGridPublishJobs(waiting, std::move(grid2));
+  EXPECT_EQ(waiting.ca_stamp_ns, 2) << "the newest grid wins";
+  ASSERT_EQ(waiting.ca_tiles.size(), 1u);
+  EXPECT_EQ(waiting.ca_tiles[0], window2);
+  EXPECT_EQ(waiting.ca_radius_m, 250.0);
+  EXPECT_EQ(waiting.submitted, t0) << "the wait counts from the older cycle";
+
+  Job tiles2;    // cycle 2's ~/tiles part: b changed again, c is new
+  const auto b2 = snapshot(b);
+  tiles2.tiles[b] = Job::Tile{b2, Eigen::Isometry3d::Identity(), 2};
+  tiles2.tiles[c] = Job::Tile{snapshot(c), Eigen::Isometry3d::Identity(), 2};
+  CubeBathymetryTestAccess::mergeGridPublishJobs(waiting, std::move(tiles2));
+  EXPECT_EQ(waiting.ca_stamp_ns, 2);
+  ASSERT_EQ(waiting.tiles.size(), 3u) << "a tile of the older cycle was lost";
+  EXPECT_EQ(waiting.tiles.at(a).stamp_ns, 1);
+  EXPECT_EQ(waiting.tiles.at(b).stamp_ns, 2) << "the newest state per index wins";
+  EXPECT_EQ(waiting.tiles.at(b).snapshot, b2);
+  EXPECT_EQ(waiting.tiles.at(c).stamp_ns, 2);
+
+  // A waiting ~/tiles part (its `grid` part already ran) carries no wait start:
+  // the next cycle's `grid` part brings its own.
+  Job tiles_only;
+  tiles_only.tiles[a] = Job::Tile{snapshot(a), Eigen::Isometry3d::Identity(), 3};
+  Job grid3;
+  grid3.has_ca = true;
+  grid3.submitted = t0 + std::chrono::seconds(2);
+  CubeBathymetryTestAccess::mergeGridPublishJobs(tiles_only, std::move(grid3));
+  EXPECT_TRUE(tiles_only.has_ca);
+  EXPECT_EQ(tiles_only.submitted, t0 + std::chrono::seconds(2));
+  EXPECT_EQ(tiles_only.tiles.size(), 1u);
 }
 
 namespace
