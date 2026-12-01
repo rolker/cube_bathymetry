@@ -24,6 +24,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -286,6 +288,22 @@ void IngestStats::clear()
   callback_busy_ = DurationSummary{};
   max_callback_gap_s_ = 0.0;
   stalls_ = 0;
+}
+
+bool ingestWindowIsIdle(
+  const IngestReport & report, const std::map<std::string, DurationSummary> & phases,
+  const std::map<std::string, std::size_t> & counters,
+  const std::set<std::string> & timer_phases)
+{
+  if (report.received > 0 || report.dropped() > 0 || !counters.empty()) {
+    return false;
+  }
+  for (const auto & p : phases) {
+    if (timer_phases.count(p.first) == 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 namespace

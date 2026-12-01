@@ -143,8 +143,10 @@ sensor mount under a dynamic vessel pose is decided by the vessel pose.
 
 Every `ingest_report_interval` the node logs one `Soundings ingest over ...` line (WARN when
 clouds were missing by publisher sequence, dropped by the node, or estimated missing from stamp
-gaps on a source without sequence numbers, or when the executor stalled; INFO otherwise;
-nothing when no cloud arrived and nothing was published):
+gaps on a source without sequence numbers, or when the executor stalled; INFO otherwise). No
+line is printed for a window in which no cloud arrived and only the periodic timers ran
+(`save`, `catalog`, `refresh_drain`, `disk_serve`): an idle node is silent, and the line comes
+back with the first cloud.
 
 - **missing by publisher seq**: exact. The clouds a publisher numbered that this subscription
   never took, lost on the wire or overwritten in the queue. It needs an rmw that fills

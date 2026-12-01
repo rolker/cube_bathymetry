@@ -28,6 +28,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -244,6 +245,14 @@ private:
     double max_callback_gap_s_ = 0.0;
     std::size_t stalls_ = 0;
   };
+
+/// True when a window is not worth a line: no cloud was received (so none was
+/// dropped and no stall was seen), no counter moved, and every phase that ran
+/// is one of @p timer_phases (periodic timers that run on an idle node too).
+  bool ingestWindowIsIdle(
+    const IngestReport & report, const std::map < std::string, DurationSummary > &phases,
+    const std::map < std::string, std::size_t > &counters,
+    const std::set < std::string > &timer_phases);
 
 /// The periodic log line for an IngestReport plus the publish-side timings.
 /// @param queue_depth the configured soundings queue depth, for comparison.

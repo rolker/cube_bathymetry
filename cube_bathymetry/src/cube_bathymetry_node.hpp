@@ -1205,6 +1205,9 @@ private:
   // phase timings (thread-safe), reported by logIngestReport.
   cube::IngestStats ingest_stats_;
   cube::PhaseTimings phase_timings_;
+  /// The phases timedCallback records: periodic timers that also run on an
+  /// idle node, so on their own they do not make an ingest report line.
+  std::set<std::string> timer_phases_;
   rclcpp::TimerBase::SharedPtr ingest_report_timer_;
   double ingest_report_interval_s_ = 30.0;
 
@@ -3190,6 +3193,7 @@ private:
   /// takes the soundings, so its time is time the soundings queue fills.
   std::function<void()> timedCallback(const char * phase, void (CubeBathymetry::* fn)())
   {
+    timer_phases_.insert(phase);
     return [this, phase, fn]() {
              const auto start = std::chrono::steady_clock::now();
              (this->*fn)();
@@ -3226,7 +3230,8 @@ private:
   }
 
   /// Periodic soundings drop/lag report (every ingest_report_interval while
-  /// ACTIVE). What the numbers mean:
+  /// ACTIVE). No line when no cloud arrived in the window and only the timers
+  /// of timer_phases_ ran (cube::ingestWindowIsIdle). What the numbers mean:
   ///  - "missing by publisher seq": EXACT count of clouds a publisher numbered
   ///    that this subscription never took: lost on the wire, or overwritten in
   ///    the best-effort KEEP_LAST queue while the executor was busy. Needs an
@@ -3253,8 +3258,10 @@ private:
     const cube::IngestReport report = ingest_stats_.take(systemNowNs());
     auto phases = phase_timings_.takeDurations();
     auto counters = phase_timings_.takeCounters();
-    if (report.received == 0 && phases.empty() && counters.empty()) {
-      return;   // nothing arrived and nothing was published: nothing to say
+    if (cube::ingestWindowIsIdle(report, phases, counters, timer_phases_)) {
+      // No cloud arrived and only the periodic timers ran: an idle node is
+      // silent. Their timings for this window are dropped with it.
+      return;
     }
     const std::string line =
       cube::formatIngestReport(report, soundings_queue_depth_, phases, counters);

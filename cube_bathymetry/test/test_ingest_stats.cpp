@@ -27,6 +27,8 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -585,4 +587,32 @@ TEST(PhaseTimings, TwoThreadsCanFeedIt)
   EXPECT_EQ(taken_a, 10000u) << "nothing is lost or counted twice across takes";
   EXPECT_EQ(taken_b, 10000u);
   EXPECT_EQ(counted, 20000u);
+}
+
+// An idle node prints nothing: no cloud, only the periodic timers ran. Any cloud,
+// any other phase or any counter makes the window worth a line.
+TEST(IngestStats, IdleWindowIsOnlyTimers)
+{
+  const std::set<std::string> timers = {"save", "catalog", "refresh_drain", "disk_serve"};
+  std::map<std::string, cube::DurationSummary> phases;
+  phases["catalog"].add(0.001);
+  phases["save"].add(0.002);
+  const std::map<std::string, std::size_t> no_counters;
+
+  cube::IngestStats stats;
+  const auto empty = stats.take(kT0 + 30 * kSecond);
+  EXPECT_TRUE(cube::ingestWindowIsIdle(empty, phases, no_counters, timers));
+  EXPECT_TRUE(cube::ingestWindowIsIdle(empty, {}, no_counters, timers));
+
+  auto with_publish = phases;
+  with_publish["publish"].add(0.01);
+  EXPECT_FALSE(cube::ingestWindowIsIdle(empty, with_publish, no_counters, timers));
+  EXPECT_FALSE(cube::ingestWindowIsIdle(empty, phases, {{"grid_jobs_coalesced", 1}}, timers));
+
+  stats.record(sample("a", 1.0));
+  const auto one_cloud = stats.take(kT0 + 60 * kSecond);
+  EXPECT_FALSE(cube::ingestWindowIsIdle(one_cloud, phases, no_counters, timers));
+  // A source that went quiet still appears in the next window, with 0 msgs: idle.
+  const auto quiet = stats.take(kT0 + 90 * kSecond);
+  EXPECT_TRUE(cube::ingestWindowIsIdle(quiet, phases, no_counters, timers));
 }
