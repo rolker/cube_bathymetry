@@ -1663,7 +1663,12 @@ private:
     waiting.grid_publisher = std::move(newer.grid_publisher);
     waiting.tiles_publisher = std::move(newer.tiles_publisher);
     waiting.logger = newer.logger;
-    // waiting.submitted stays: the wait is measured from the older cycle.
+    // waiting.submitted stays: the wait is measured from the older cycle. A
+    // waiting ~/tiles part carries none (publishBounded), so the next cycle's
+    // first part brings its own.
+    if (waiting.submitted == std::chrono::steady_clock::time_point{}) {
+      waiting.submitted = newer.submitted;
+    }
   }
 
   /// Build and send a job's GridMaps. Runs on the publish worker (publish_thread)
@@ -1738,22 +1743,42 @@ private:
     return last_ns.compare_exchange_strong(last, now_ns);
   }
 
-  /// Run a cycle's job: hand it to the worker, or run it here.
-  void dispatchGridPublishJob(GridPublishJob && job)
+  /// Run one part of a cycle's job (publishBounded dispatches the `grid`, then
+  /// the ~/tiles): hand it to the worker, or run it here. Only the cycle's
+  /// first part sets the wait's start and counts a merge, so each stays once
+  /// per cycle: the second part folding into the first is the design, not a
+  /// backlog. Adds the hand-off time to @p handoff_s; returns whether
+  /// anything was dispatched.
+  bool dispatchGridPublishJob(GridPublishJob && job, bool first_part, double & handoff_s)
   {
     if (!job.has_ca && job.tiles.empty()) {
-      return;
+      return false;
     }
     if (publish_worker_) {
       const auto start = std::chrono::steady_clock::now();
-      job.submitted = start;
-      if (publish_worker_->submit(std::move(job))) {
+      if (first_part) {
+        job.submitted = start;
+      }
+      if (publish_worker_->submit(std::move(job)) && first_part) {
         phase_timings_.count("grid_jobs_merged");
       }
-      phase_timings_.add("handoff", secondsSince(start));
+      handoff_s += secondsSince(start);
     } else {
       runGridPublishJob(job);
     }
+    return true;
+  }
+
+  /// A job with this cycle's frame, publishers and logger, and nothing to send.
+  GridPublishJob newGridPublishJob()
+  {
+    GridPublishJob job;
+    job.map_frame = map_frame_;
+    job.cell_size = cell_size_;
+    job.grid_publisher = grid_publisher_;
+    job.tiles_publisher = tiles_publisher_;
+    job.logger = get_logger();
+    return job;
   }
 
   /// Drop a waiting job and wait for a running one (reset: the waiting job
@@ -1795,7 +1820,11 @@ private:
   // Everything that reads or changes the sheet, the refresh tracker or the
   // catalog runs here, on the soundings thread: the window selection, the tile
   // snapshots and the quantized coverage push. Only the GridMap build and send
-  // is handed off (dispatchGridPublishJob).
+  // is handed off (dispatchGridPublishJob), in two parts: the `grid` as soon as
+  // the window is prepared, so the collision-avoidance window does not wait for
+  // the coverage push (nor is held back by an error in it), then the ~/tiles.
+  // With the worker the second part waits behind the first, or merges into it
+  // while it still waits; either way `grid` goes out before this cycle's tiles.
   void publishBounded()
   {
     if(geo_map_sheet_->grids().empty()) {
@@ -1806,22 +1835,25 @@ private:
     if(!currentMapFromEarth(map_from_earth)) {
       return;
     }
-    GridPublishJob job;
-    job.map_frame = map_frame_;
-    job.cell_size = cell_size_;
-    job.grid_publisher = grid_publisher_;
-    job.tiles_publisher = tiles_publisher_;
-    job.logger = get_logger();
     SnapshotCache snapshots;
-    prepareCaGrid(map_from_earth, job, snapshots);
+    double handoff_s = 0.0;
+    GridPublishJob grid_job = newGridPublishJob();
+    prepareCaGrid(map_from_earth, grid_job, snapshots);
+    const bool grid_dispatched =
+      dispatchGridPublishJob(std::move(grid_job), true, handoff_s);
+    GridPublishJob tiles_job = newGridPublishJob();
     const auto tiles_start = std::chrono::steady_clock::now();
     const double before = snapshots.seconds;
-    publishDirtyTiles(map_from_earth, job, snapshots);
+    publishDirtyTiles(map_from_earth, tiles_job, snapshots);
     // The coverage push is the dirty-tile pass less its snapshots.
     phase_timings_.add("coverage_push",
       secondsSince(tiles_start) - (snapshots.seconds - before));
     phase_timings_.add("snapshot", snapshots.seconds);
-    dispatchGridPublishJob(std::move(job));
+    const bool tiles_dispatched =
+      dispatchGridPublishJob(std::move(tiles_job), !grid_dispatched, handoff_s);
+    if (publish_worker_ && (grid_dispatched || tiles_dispatched)) {
+      phase_timings_.add("handoff", handoff_s);
+    }
   }
 
   // The frame the `grid` window is centred on: window_frame when set (a static

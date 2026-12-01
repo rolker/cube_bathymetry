@@ -218,7 +218,8 @@ window's last cloud): an idle node is silent, and the line comes back with the f
   (executor) thread: `publish` (the whole cycle the thread was held for), within it
   `snapshot` (copying the window's and the changed tiles' values out of the sheet, which
   runs CUBE's deferred median-queue flush) and `coverage_push` (the quantized
-  `~/coverage_tiles` push), and `handoff` (passing the job to the worker); `evict`; and the
+  `~/coverage_tiles` push), and `handoff` (passing the cycle's `grid` and `~/tiles` parts to
+  the worker, one sum per cycle); `evict`; and the
   `save`, `catalog`, `refresh_drain` and `disk_serve` timers. On the publish worker (or
   inline, with `publish_thread` false): `ca_build_send` (project, fill, convert and send
   `grid`), `tiles_build_send` (the `~/tiles` GridMaps) and `worker_wait` (hand-off to start).
@@ -239,7 +240,12 @@ changes the sheet runs: the window selection, one **snapshot** per tile (the fin
 `GeoGrid::values()`, taken once per tile even when it is both in the window and changed),
 and the quantized coverage push with its tracker and catalog bookkeeping. On the worker:
 projecting the snapshots into the `map` frame, filling the GridMap, converting and sending
-it. The worker reads only the snapshots it was handed, which nothing else changes, so it
+it. The cycle hands its `grid` over as soon as the window is snapshotted, before the coverage
+push, and its `~/tiles` after the push, so the collision-avoidance window does not wait for
+the push (nor for an error in it); inline, `grid` is sent at that point too, as before the
+worker. The `~/tiles` part waits behind the `grid` part or joins it while it waits, so on
+each topic the messages and their order are those of the inline path.
+The worker reads only the snapshots it was handed, which nothing else changes, so it
 needs no lock on the sheet; every ROS callback stays in the node's one default callback
 group on the `SingleThreadedExecutor`. At most one cycle waits for the worker: a newer one
 replaces its `grid` and adds its tiles (newest per tile), so the worker never falls behind
