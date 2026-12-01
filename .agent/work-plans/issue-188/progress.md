@@ -386,3 +386,250 @@ None.
 **Decision**: merge
 
 Asked: "Merge pull request 190 into `jazzy` with a merge commit, with F1 and F2 added to follow-up issue 189 as a comment?" (F1: `grid_publish_interval` also sets the `~/tiles` cadence but the README row and the configure comment describe only `grid`; F2: an unresolved explicit `window_frame` publishes the whole resident set as one dense grid, roughly 800 MB for two small patches 10 km apart at 1 m), with CI passing on `4a7e336`, Copilot not requested (out of quota), and the Codex cold read approved. Owner's answer: "Merge; carry F1 and F2 to issue 189 (Recommended)". Posted on issue 189 as a comment. Issue 188 stays open: four parts remain.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 07:58 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: plan
+**Decision**: revise
+
+Pull request #190 (part 1) merged into `jazzy` as `e91433d`; the issue stays open (`Part of #188`, four parts remain). Asked: "cube_bathymetry part 2 (the ingest report, `e73ad6a`): shall I start its plan?" Owner's answer: "2 yes". The plan details only part 1, so it is refreshed for part 2: field commit `e73ad6a`, the soundings drop and lag report.
+
+## Plan Authored
+**Status**: complete
+**When**: 2026-12-01 08:01 -05:00
+**By**: Claude Code Agent (claude-sonnet-5-5)
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `5ad1473`
+
+Revision for part 2 (field `e73ad6a`, the soundings drop/lag report); part 1 marked delivered (#190, `e91433d`). Trial merge: four keep-both conflicts (CMakeLists test block, node.hpp after `lookupAtOrLatest`, two hunks of `test_grid_window.cpp`, README), no clash with part 1's guard because the field commit only wraps `pingCallback` in a new `soundingsCallback`. Plan adds a follow-up so guard drops (older than tf history, no transform) show per source in the report and trigger WARN, a review checklist for `e73ad6a` (including a likely false WARN for sonars slower than 2 Hz), and the Rolling check of `test_ingest_stats`.
+
+## Plan Review
+**Status**: complete
+**When**: 2026-12-01 08:02 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: ready
+
+**Issue**: #188 — Field import: cube_bathymetry (2026-10-23), grid window, soundings queue, ingest report, publish thread, coverage reset gate and drying rule
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `5ad1473` (part 2 revision)
+**Branch**: `feature/issue-188`
+
+### Evaluation
+
+| Dimension | Verdict | Notes |
+|---|---|---|
+| Scope | Good | One field commit (`e73ad6a`, +1130/-5, 7 files), four conflict resolutions, one small follow-up (drop counters) and one conditional follow-up (stall WARN). Right size for one pull request. |
+| Issue alignment | Good | Part 2 of the owner's five-part split; parts 3 to 5 kept as short notes by design. |
+| File targeting | Good | Trial merge reproduced (`git merge --no-ff --no-commit e73ad6a` in a throwaway worktree, merge base `6f2f48a`): exactly the four conflicting files the plan names; `ingest_stats.h`/`.cpp`/`test_ingest_stats.cpp` new, the library, install and node link lines auto-merge. |
+| Consequences | Needs work | README report text has one claim that is false on the merged tree (finding 4); the follow-up's catch-path drop is missing (finding 2). |
+| Principle alignment | Good | "Test what breaks": tests planned for each follow-up. Serves: "Goals file: none registered for the project. In practice the vessel `grid` collision-avoidance window and coverage scoring (losing soundings silently is what the report ends); design document: none." — acceptable for a project with no goals file. |
+| ADR compliance | Good | ADR-0013 entries, ADR-0002 worktree; nothing else triggered. |
+| ROS conventions | Good | Subscription QoS kept on the merged tree: `create_subscription<PointCloud2>("soundings", rclcpp::SensorDataQoS().keep_last(soundings_queue_depth_), [this](UniquePtr msg, const rclcpp::MessageInfo & info){ soundingsCallback(msg, info); })` (merged `cube_bathymetry_node.hpp:755`); the `MessageInfo` signature does not change QoS. Wall timer for the report, declared once at configure, timer created in `on_activate`, cancelled in `on_deactivate` and `releaseConfiguredEntities`. |
+
+### Conflict resolutions checked (trial merge)
+
+- CMakeLists test block: HEAD's four tests, then the field's two `test_ingest_stats` lines. Correct.
+- `cube_bathymetry_node.hpp`: HEAD's `decidePingTransform` body ends at `return PingTransform::kFound;` with its `}` being the shared one after the markers; the field's block ends at `logIngestReport`'s `if/else` with the same shared `}`. Plan's resolution (add `  }` after HEAD's block) is correct.
+- `test_grid_window.cpp`: hunk 1 identical structure (`return "?";` then shared `}`); hunk 2 two independent test groups. Correct.
+- README: confirmed that the field's `ingest_report_interval` row lands after the guard paragraph in the merge result, and the table ends at the `soundings_queue_depth` row followed by a blank line and the best-effort paragraph. The row must move directly under the `soundings_queue_depth` row (before the blank line). Plan's resolution is correct.
+
+### Findings
+
+1. **[Issue alignment] minor** — The plan says the field commit "does not edit `pingCallback`". It does, at the tail: `e73ad6a` wraps `publishBounded()` and `evictColdTiles()` inside `pingCallback` with `phase_timings_.add("publish"/"evict", ...)` (field hunk `@@ -2720,11 +2842,15 @@`). The conclusion holds (the guard's early returns are untouched and the region auto-merges), but correct the sentence, and note that `callback busy` therefore includes publish and evict time.
+2. **[Consequences] should-fix in the follow-up** — `pingCallback` has three whole-cloud early returns after `soundingsCallback` has counted the cloud as received, not two: `kNone`, `kOlderThanHistory`, and the `catch (const std::exception &)` "Could not read soundings cloud" return (missing field in the cloud). The third loses the whole cloud just as silently in the report. Count it with `recordDropped(source, unreadable)` too. Deliberately NOT counted: the inactive-state return (`soundingsCallback` does not record a sample when inactive, so it is neither received nor dropped: consistent), and the per-point non-finite drops (partial, already a throttled WARN with counts). Say both in the README sentence.
+3. **[Approach] confirmed defect, fix in this pull request** — `IngestStats::record` counts a stall when the system-clock gap between two consecutive soundings callbacks exceeds a fixed `stall_threshold_s_` (0.5 s), and `logIngestReport` WARNs on `report.stalls > 0`. A sonar under 2 Hz (deep-water multibeam), a paused sonar or a gap between survey lines therefore WARNs every window with nothing lost. Note the plan's proposed fix does not fit the code as written: the callback gap is measured across ALL sources on the one subscription, not per source, so "the source's median period" is not the right reference with several boats or sonars. A simpler and exact discriminator is already in the sample: a real executor stall leaves the message that ends the gap waiting in the queue (`callback_ns - received_ns` large), a no-traffic gap does not. Proposed: count a stall only when the gap exceeds the threshold AND that message's queue wait exceeds some fraction of it (fall back to today's rule when `received_ns` is 0), or take stalls out of the WARN condition and WARN on queue wait instead. Same for `stamp_estimated_missing`: a heuristic should not drive WARN on its own where sequence numbers are available (`has_sequence`). This belongs in this pull request: on a vessel a WARN every 30 s that means nothing trains operators to ignore the line whose purpose is to show real loss. Put the choice in the Decision summary for the owner, with the fix implemented as proposed.
+4. **[Consequences] minor** — "nothing when no cloud arrived and nothing was published" (README and the `logIngestReport` comment) is not true on the merged tree: the `catalog` timer is created unconditionally in `on_activate` and wrapped in `timedCallback`, so `phases` is never empty after the first catalog tick and an INFO line prints every window on an idle node. Either accept it and correct the text, or skip the line when `received == 0` and only timer phases ran. Decide and make README match.
+5. **[Approach] note, not blocking** — `recordDropped` turning the report to WARN on tf drops: small and right, and consistent with this repo's AGENTS.md ("silent failures ... are not nits"); it does change when the periodic line is WARN on a vessel (about 6 clouds once per start-up, per part 1), so keep it in the Decision summary as the plan already does, but implement it rather than wait.
+6. **[Verification] minor** — Ping-path cost: "measure it" is enough if it is done concretely. Add a non-asserting measurement to `test_ingest_stats` (ROS-free, runs locally): `record()` 100k samples over 4 sources with full 64-interval windows, report ns/call via `RecordProperty` or stdout, as `test_slope_incidence` already measures its sampler. If it exceeds a few microseconds per call, cache the median per source and refresh it every N samples. The second `get_current_state()` and the GID copy are negligible; do not optimise them.
+
+### Summary
+
+The trial merge reproduces exactly as planned and all four resolutions, including the README row placement, are correct; QoS survives the new callback signature. The plan is ready to implement with three adjustments: count the unreadable-cloud return too, fix the stall WARN with the queue-wait discriminator (the median-period idea does not match a cross-source gap), and make the README's "nothing when idle" claim true or remove it.
+
+### Recommended Actions
+
+- [ ] Correct step 2's "does not edit `pingCallback`" sentence (finding 1).
+- [ ] Add the catch-path `recordDropped(..., unreadable)` and document the deliberately uncounted returns (finding 2).
+- [ ] Implement the stall/heuristic WARN fix with tests and list it in the Decision summary (finding 3).
+- [ ] Resolve the idle-line claim in README and the code comment (finding 4).
+- [ ] Add the `record()` cost measurement to `test_ingest_stats` (finding 6).
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 08:28 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: plan
+**Decision**: proceed
+
+Asked: "Proceed to implementation with these as directions: clouds dropped by the guard or unreadable are shown in the report and make it a warning (F2, F5); a stall counts only when messages were actually waiting, and the time-stamp heuristic alone does not warn where sequence numbers exist (F3); an idle node prints no line (F4); the cost is measured (F6)?" Owner's answer: "Proceed as described (Recommended)". The six findings of the plan review are quoted in the implement handoff as directions; each behaviour choice is restated for him at the publish checkpoint.
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-01 08:43 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Branch**: feature/issue-188 at `39c7429`
+
+Part 2 only: field commit `e73ad6a` (soundings drop/lag report).
+
+- `e5af199` merge `--no-ff e73ad6a` (field hash kept); four keep-both conflicts resolved as planned (CMake test block; `node.hpp` part 1's `PingTransform`/`lookupForPing`/`decidePingTransform` then the field's `secondsSince` ... `logIngestReport`; both `test_grid_window.cpp` hunks; README, with the `ingest_report_interval` row moved under `soundings_queue_depth`). Subscription still `SensorDataQoS().keep_last(soundings_queue_depth_)` with the `(UniquePtr, const rclcpp::MessageInfo &)` callback; part 1's guard, counter and WARN untouched. Correction of fact to the plan: the field commit DOES edit `pingCallback` at its tail (`phase_timings_.add("publish"/"evict", ...)` around `publishBounded()`/`evictColdTiles()`), so `callback busy` includes publish and evict time.
+- `6076710` `IngestStats::recordDropped(source, IngestDropReason)`: the three whole-cloud returns in `pingCallback` (no transform, older than the tf history, unreadable) counted per source and reason, printed, and in the WARN condition (`IngestReport::warrants_warning`). Not counted, said in README: inactive-state clouds, per-point non-finite drops. Tests: `test_ingest_stats` and node test `DroppedCloudsShowInTheIngestReport`.
+- `0b537dd` stall false alarm: a callback gap over 0.5 s is a stall only when the cloud ending it had waited in the queue more than `kStallQueueWaitFraction` = 0.5 of the gap (fallback to the gap alone when `received_ns` is 0); the stamp-gap heuristic no longer WARNs on its own for a source with sequence numbers. Seven tests.
+- `4274998` idle node prints no line: `cube::ingestWindowIsIdle` (no cloud, no counter, only `timedCallback` phases). Test.
+- `7fe5a16` `record()` cost measurement: about 210 ns/call (100k calls, 4 sources, full 64-interval windows), so the median is not cached.
+- `449e469` review defect: sequence cursors were per source, but a publisher numbers across frame_ids; a bag replay (one publisher, every boat) reported false exact losses as WARN (21 for 0 lost in the test). Now per publisher across sources. Test.
+- `39c7429` README: age carries host clock offset; `callback busy` includes publish and evict.
+- Rolling local checks: `test_ingest_stats` 29 passed, `test_node_lifecycle` 68 passed, scratch `test_grid_window` (Rolling one-line fix, not committed) 23 passed; `ament_uncrustify`, `ament_cpplint` clean. Jazzy CI is the gate.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-01 09:36 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: changes-requested
+
+**Branch**: feature/issue-188 at `52333ad`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: +1809/-115 in 9 files; vessel ingest path, new rmw message-info use)
+**Must-fix**: 2 | **Suggestions**: 7
+**Round**: 1 | **Ship**: continue — round 1: 2 must-fix; first round always re-reviews after fixes
+
+Scope: part 2 (field `e73ad6a` merged as `e5af199`, follow-ups `6076710`..`39c7429`). Merge resolutions checked: `node.hpp` keeps part 1's `PingTransform`/`lookupForPing`/`decidePingTransform` and adds the field block after its closing brace; subscription is still `SensorDataQoS().keep_last(soundings_queue_depth_)` with the `(UniquePtr, const rclcpp::MessageInfo &)` callback; part 1's guard is unchanged apart from the added `recordDropped` calls. Checked read-only on the `jazzy` branches: Fast DDS gives `received_timestamp` = reception time on `system_clock` (Fast-DDS 2.14.x `Time_t::now`) plus the writer sequence number and GUID; rmw_zenoh gives a system-clock receive time and a sequence number; Cyclone gives `system_clock::now()` at take time and no sequence number; rclcpp intra-process leaves those fields uninitialised. `RMW_GID_STORAGE_SIZE` is 16 on Jazzy; the code uses `sizeof`. No Jazzy compile risk found. Reported WARN cases with Fast DDS: a healthy 10 to 50 Hz boat, a slow or paused sonar, two publishers on one `frame_id`, a bag replay through one publisher and a publisher restart are all INFO, apart from must-fix 2. A real stall, loss on the wire or overwrite in the queue, and start-up guard drops all WARN. Ran on Rolling: `make -j4` of node, `test_node_lifecycle`, `test_ingest_stats`; `test_ingest_stats` 29 passed; `test_node_lifecycle` (`ROS_DOMAIN_ID=87`) 68 passed; cppcheck clean on the new files. Not run: Jazzy build, `test_grid_window`. Cross-model: codex and gemini completed.
+
+### Findings
+- [x] (must-fix) Dangling references in tests: `const auto & s = sourceIn(stats.take(...), ...)` binds into a temporary `IngestReport` that is destroyed at the end of the statement, so the assertions read freed memory (7 sites); keep the report in a local first — `cube_bathymetry/test/test_ingest_stats.cpp:101,114,123,175,192,205,238`
+- [x] (must-fix) Stamp median never re-learns a slower period: an interval judged a gap is never pushed into `intervals`. After a ping-rate step above 1.8x (range or mode change), or with alternating long and short intervals (multi-ping), every later interval counts as a gap until the node is reactivated. With sequence numbers the line stays INFO but prints a growing false "est. missing". Without them it is a WARN every window. Fix: re-lock after N consecutive gaps, or similar, and add a test — `cube_bathymetry/src/ingest_stats.cpp:203-218`
+- [x] (suggestion) Cyclone DDS (Jazzy) puts the take time in `received_timestamp`, not 0. Queue wait then reads about 0, no stall is ever counted, and the zero fallback never triggers, so the README sentence "On an rmw that gives no receipt time every gap over 0.5 s counts" is wrong for it. Fix the README and header text, or treat a take-time rmw as having no receipt time. Boats run Fast DDS, so this is not must-fix — `README.md` (executor stalls bullet), `cube_bathymetry/include/cube_bathymetry/ingest_stats.h:163-167`
+- [x] (suggestion) A stall that overflows the keep-last queue (gap > 2 x depth / rate) is not counted as a stall, because the oldest surviving cloud waited only about depth / rate. The loss still WARNs by sequence, but the line blames the wire. Also count a stall when the wait exceeds `stall_threshold_s_` — `cube_bathymetry/src/ingest_stats.cpp:159-164`
+- [x] (suggestion) Wall-clock steps (GPS or chrony): `callback_ns < received_ns` falls back to counting the gap as a stall, and forward steps inflate gaps and waits. Treat a negative delta as "no wait", not as unknown, and measure callback gaps and the window on `steady_clock` — `cube_bathymetry/src/ingest_stats.cpp:159`, `cube_bathymetry/src/cube_bathymetry_node.hpp` (`systemNowNs`)
+- [x] (suggestion) `DurationSummary::max_s` starts at 0, so all-negative ages (sonar clock ahead) print "max 0 ms" with a negative mean, which hides the very offset the README tells operators to read; seed it from the first sample — `cube_bathymetry/src/ingest_stats.cpp:44`
+- [x] (suggestion, owner call) A stall that the queue absorbs with nothing lost still WARNs. The plan's own part 3 note measures about 280 ms of snapshot plus 240 ms of coverage push on the ingest thread at large grids. Until part 3, a publish over 0.5 s under steady traffic can therefore make every window WARN. Decide whether a lossless stall should be INFO, or should use a threshold tied to the queue depth — `cube_bathymetry/src/ingest_stats.cpp:104` (deferred: owner call: left as is (a lossless stall stays WARN); both options set out for the owner's decision at the publish checkpoint)
+- [x] (suggestion) For part 3: `IngestStats` (`record`, `recordDropped` in `pingCallback`) must stay on the thread that runs `logIngestReport`. `PhaseTimings` drains with two lock takes, which gives a torn snapshot once a worker feeds it, so add one `take()`. Intra-process delivery (rclcpp jazzy `subscription_intra_process.hpp:173`) leaves the sequence number and receipt time uninitialised, so never compose this node with intra-process comms without checking `from_intra_process` — `cube_bathymetry/include/cube_bathymetry/ingest_stats.h:77-90`, `cube_bathymetry/src/cube_bathymetry_node.hpp` (`soundingsCallback`) (deferred: part 3: record/recordDropped stay on the logIngestReport thread; PhaseTimings needs one take() once a worker feeds it; intra-process leaves sequence and receipt time uninitialised (recorded in the Implementation entry))
+- [x] (suggestion) Merge commit `e5af199` carries git's default message with `# Conflicts:` lines and no trailer. The repo's precedent is mixed: part 1's field merge `e6f2703` has a descriptive message and trailer, while sync merge `88767d0` is bare. Do not rewrite it; state the four resolutions in the pull request body (`progress.md` already has them) — `e5af199` (deferred: handled by the pull request text: the host states the four merge resolutions there; the merge commit is not rewritten)
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-01 09:48 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `e79b0a2`
+**Addressed**: Local Review (Pre-Push) at `52333ad` (2026-12-01 09:36 -05:00)
+**Commits**: 9bad0d4, 3e98b46, 5ad979a, 2599c2d, 1ed77e4, e79b0a2
+
+### Actions
+- [x] (must-fix) dangling references into a temporary `IngestReport`: eight sites (the review listed seven; 253 too), each report now a local — `cube_bathymetry/test/test_ingest_stats.cpp` (9bad0d4). AddressSanitizer, standalone g++ `-fsanitize=address` in the scratchpad: the old test reports `heap-use-after-free`; after the fix 29 passed, clean (and 36 clean at the end of this pass). `test_grid_window.cpp`'s ingest test copies `SourceReport` by value: no such pattern.
+- [x] (must-fix) stamp period never re-learned — `cube_bathymetry/src/ingest_stats.cpp` (`record`), `ingest_stats.h` (3e98b46). Re-learn when `kRelearnAfterGaps` = 8 of the last 16 intervals were gaps, from the intervals since the first of them: 8 is the evidence `min_intervals` asks for by default before a period is trusted at all, so a change costs at most 8 false gaps once; one outage or loss scattered over less than half the intervals never reaches it. Gaps are judged against gap_factor x the upper quartile of the window (not the median) and missing clouds counted against the mean, so a short, long, short, long pattern (dual-swath, multi-ping) is not half gaps: from the start its long interval is the reference; if it starts after a uniform period it is re-learned after 8 gaps. Can no longer tell: sustained loss of half the clouds or more (learned as the cadence), a single lost cloud of a pair, and for about 48 intervals after a speed-up a hole under 1.8 old periods; the README says so. `period re-learned` prints on the source. Tests: slower rate, faster rate, alternating from the start, alternating after a uniform period.
+- [x] (suggestion) what each rmw gives (Fast DDS and rmw_zenoh: system-clock receive time and sequence number; Cyclone: take time, no sequence number, so no stall and no exact loss) — `README.md`, `ingest_stats.h` (5ad979a). Text only.
+- [x] (suggestion) a stall that overflowed the keep-last queue: also a stall when the ending cloud's wait alone exceeds the threshold (still only for the cloud that ends a gap over the threshold, so the drain behind it is not counted) — `cube_bathymetry/src/ingest_stats.cpp` (`record`) (2599c2d). Test: 5 s stall, 10 Hz, depth 10.
+- [x] (suggestion) wall-clock steps: a negative wait is no wait (0); callback gaps and the report window on the steady clock (`IngestSample::callback_steady_ns`, `take()`, node `steadyNowNs()`), the queue wait stays on the system clock; times still injected as ns — `ingest_stats.cpp`, `ingest_stats.h`, `cube_bathymetry_node.hpp`, `test_grid_window.cpp:109` (1ed77e4). Test: a step back and a step forward.
+- [x] (suggestion) `DurationSummary::max_s` seeded from the first sample — `cube_bathymetry/src/ingest_stats.cpp:37` (e79b0a2). Test: negative ages.
+- [x] (suggestion, owner call) lossless stall WARNs — `cube_bathymetry/src/ingest_stats.cpp:106` (deferred: owner's decision at the publish checkpoint; code left as is, both options given to the host)
+- [x] (suggestion) for part 3 — `ingest_stats.h`, `cube_bathymetry_node.hpp` (deferred: part 3). Recorded: `IngestStats::record` and `recordDropped` must stay on the thread that runs `logIngestReport` (IngestStats is not thread-safe; only `PhaseTimings` is shared); `PhaseTimings` drains with two lock takes (`takeDurations`, `takeCounters`) and needs one `take()` returning both once a worker feeds it, or the snapshot is torn; intra-process delivery leaves the sequence number and receipt time uninitialised, so the node must not be composed with intra-process comms without checking `from_intra_process`.
+- [x] (suggestion) merge commit `e5af199` default message (deferred: not rewritten; the host states the four resolutions in the pull request text)
+
+### Verification (Rolling; Jazzy CI after the host's push is the gate)
+- `make -j4 cube_bathymetry_node test_node_lifecycle test_ingest_stats` in `sensors_ws/build/cube_bathymetry`: builds (only the existing tf2 `TRANSFORM_LISTENER_HEADER_DEPRECATION` warning).
+- `./test_ingest_stats`: `[  PASSED  ] 36 tests.` (29 before; record cost 149 ns/call).
+- `ROS_DOMAIN_ID=87 ./test_node_lifecycle`: `[  PASSED  ] 68 tests.`
+- scratch copy of `test_grid_window.cpp` with the Rolling `(*helper_)` fix, compiled with the target's flags, deleted after, `ROS_DOMAIN_ID=87`: `[  PASSED  ] 23 tests.`
+- `ament_uncrustify` and `ament_cpplint` on `ingest_stats.cpp`, `ingest_stats.h`, `test_ingest_stats.cpp`, `test_grid_window.cpp`: no problems.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-01 09:58 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: changes-requested
+
+**Branch**: feature/issue-188 at `4c3c15e`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: whole-branch diff +2187/-115 in 9 files; vessel ingest path; round 2 scaled to the fix commits 9bad0d4..e79b0a2)
+**Must-fix**: 1 | **Suggestions**: 6
+**Round**: 2 | **Ship**: recommended — round 2: 1 mechanical must-fix (prev 2), not rising; fix and ship rather than another full round
+
+Scope: round 1's fixes. `9bad0d4`: every report is a local before `sourceIn`; no reference into a temporary remains. `2599c2d`: the added `wait > stall_threshold_s_` is still evaluated only for the cloud ending a callback gap over the threshold, so the drain behind it (gaps of about 1 ms) is not counted; `StallThatOverflowsTheQueueCounts` asserts 1. `1ed77e4`: gaps and the window use `callback_steady_ns` / `take(steadyNowNs())`, the wait compares `callback_ns` with `received_ns` (both system clock), the test helper sets both clocks; `steadyNowNs()` is std::chrono only, `<chrono>` is included, and `test_grid_window` reaches it through the existing friend struct: no Jazzy compile risk found (C++17, so the `static constexpr` members odr-used by `EXPECT_EQ` are inline). `e79b0a2` correct. `3e98b46` simulated against the library (scratch program, ASan/UBSan, removed): steady 10 Hz with Gaussian jitter up to 0.2 T gives no gap; one lost cloud and a burst are counted exactly; 5 to 25 % random loss WARNs every window and is counted to within 10 %; a rate step down costs 8 false gaps once (14 WARN windows of 85 with the rate toggled every 30 s); a step up and the 1+1 and 2+1 short/long patterns are clean; sources keep their own state per `frame_id`. With sequence numbers the heuristic only prints. Ran on Rolling: `make -j4` of node, `test_node_lifecycle`, `test_ingest_stats`; `test_ingest_stats` 36 passed; `test_node_lifecycle` (`ROS_DOMAIN_ID=87`) 68 passed; scratch `test_grid_window` with the `(*helper_)` change (not committed, removed) 23 passed; cppcheck, `ament_uncrustify`, `ament_cpplint` clean. Not run: any Jazzy build. Cross-model: codex and gemini completed; their unbounded source and publisher maps item is issue 189's, and the 10, 12, 11 reorder item, NaN or infinite stamps (the stamp comes from integer header fields), log escaping, the lambda `const char *`, the shallow-queue stall (default depth 100) and the backward stamp re-baseline were judged not worth a finding.
+
+### Findings
+- [x] (must-fix) The count against the mean interval hides real loss: a pause (or any outlier) that enters `intervals` before the period is known, or through a re-learn that copies from a first gap that was a pause, inflates `mean(intervals)` (the upper quartile is unaffected), so a later real gap is counted in `stamp_gaps` but `round(interval / mean) - 1` is 0: no estimate, and no WARN on a source without sequence numbers, for up to `period_window` (64) intervals; `period` prints wrong as well. Simulated: 4 clouds, a 60 s pause, 2 clouds lost within the next 60 intervals gives `stamp gaps 1 (~0 msgs; period 3.629 s)` and INFO. Regression from the median: count at least one cloud per gap (`std::max(ratio, 2.0) - 1`), take the period from intervals at or under gap_factor x the upper quartile so it prints honestly, and add a test — `cube_bathymetry/src/ingest_stats.cpp:221-224,311`
+- [x] (suggestion) A regular cadence whose long interval comes in fewer than 1 of every 3 intervals (3 short + 1 long, or rarer) is a gap at every long interval and never re-learned (gaps stay under 8 of 16; gaps are not period samples, so the upper quartile never reaches them): WARN every window without sequence numbers (simulated 3+1, 4+1, 5+1, 8+1: every window). Not a regression (the median did the same) and the boats number their clouds; say the limit in the README, or re-learn on a recurring pattern — `cube_bathymetry/src/ingest_stats.cpp:218,247`, `README.md` (est. missing by stamp gaps)
+- [x] (suggestion) README understates when loss is learned as the cadence: heavy random loss re-learns by chance (8 of 16 gaps) well below half: simulated at 10 Hz, 30 % loss is estimated at 716 of 1814, 40 % at 587 of 2410 (it still WARNs nearly every window). Say "a quarter or more of the clouds lost at random is under-counted" — `README.md` (est. missing by stamp gaps), `cube_bathymetry/include/cube_bathymetry/ingest_stats.h` (stamp_gaps comment)
+- [x] (suggestion) A forward system-clock step between a cloud's receipt and its callback inflates that wait by the step: a false stall (one WARN window) when that callback gap is over 0.5 s (a sonar at 2 Hz or slower, or the first cloud after a pause), and queue wait max and `~N of depth` read the step size for that window. The README's "a step of that clock between receipt and callback reads as no wait" holds only for a step back; `SystemClockStepsDoNotMakeStallsOrGaps` steps before receipt. Fix the sentence and add the case to the test (found also by codex and gemini) — `README.md` (per source bullet), `cube_bathymetry/src/ingest_stats.cpp:162`, `cube_bathymetry/test/test_ingest_stats.cpp:665-676`
+- [x] (suggestion) The first window after activation starts at the first cloud (`clear()` leaves `window_start_ns_` 0), not at activation: a cloud arriving just before the first tick gives a window of milliseconds and inflated rate, backlog and `callback busy` (over 100 %). Seed the window on activation, e.g. `take(steadyNowNs())` after `clear()` (codex and gemini) — `cube_bathymetry/src/cube_bathymetry_node.hpp:867`, `cube_bathymetry/src/ingest_stats.cpp:152`
+- [x] (suggestion) The headline prints `missing by publisher seq 0` when no source carries sequence numbers (Cyclone), which reads as exact zero loss; print `n/a` there as the source part does (gemini) — `cube_bathymetry/src/ingest_stats.cpp:382`
+- [x] (suggestion) Stale "median" left after the switch to the upper quartile and the mean: `@param gap_factor ... x median`, the test file's header comment and the cost-measurement test's comments — `cube_bathymetry/include/cube_bathymetry/ingest_stats.h:207`, `cube_bathymetry/test/test_ingest_stats.cpp:23,865-888`
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-01 10:05 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `ea7ca35`
+**Addressed**: Local Review (Pre-Push) at `4c3c15e` (2026-12-01 09:58 -05:00)
+**Commits**: 1838a3f, cf27879, a24a199, 2810e33, d3b4821, 31ebc28, ea7ca35
+
+### Actions
+- [x] (must-fix) count against a period without outliers, at least one cloud per gap: `period()` = mean of the intervals at or under gap_factor x the upper quartile, used for the count and the printed period; `std::max(ratio, 2.0) - 1`; test `PauseBeforeThePeriodIsKnownDoesNotHideALaterHole` (4 clouds, 60 s pause, 2 lost 30 intervals later: gaps 1, estimate >= 2, period 0.1, WARN without sequence numbers) — `cube_bathymetry/src/ingest_stats.cpp`, `ingest_stats.h`, `README.md` (1838a3f)
+- [x] (suggestion) README states the sparse short/long limit: never re-learned under one long in three, or under one in two when the pattern starts after another cadence (simulated against the library after the fix: 3+1, 4+1, 8+1 WARN every window from the start; 2+1 every window after a uniform period; 1+1 and 2+1 from the start clean) — `README.md` (cf27879; also rewraps a line 1838a3f left long)
+- [x] (suggestion) "a quarter or more of the clouds lost at random is under-counted" in the README, the stamp_gaps comment and the kRelearnAfterGaps comment (re-simulated after the fix: 25 % est. 1129 of 1476, 30 % 926 of 1765, 40 % 569 of 2345, WARN 59 of 60 windows) — `README.md`, `ingest_stats.h` (a24a199)
+- [x] (suggestion) forward system-clock step after receipt: README sentence corrected, code comment, test `SystemClockStepForwardAfterReceiptReadsAsAWait` (10 Hz: wait 10.001 s, no stall; 1 Hz: one false stall, WARN); no behaviour change — `README.md`, `ingest_stats.cpp`, `test_ingest_stats.cpp` (2810e33)
+- [x] (suggestion) first window seeded at activation: `ingest_stats_.take(steadyNowNs())` after `clear()` in on_activate (the report is empty after clear() and discarded: no sources, no drops, no busy); ROS-free test `TakeAfterClearSeedsTheWindow` (test_node_lifecycle has no ingest-report hook) — `cube_bathymetry_node.hpp`, `test_ingest_stats.cpp` (d3b4821)
+- [x] (suggestion) headline prints `missing by publisher seq n/a` when no source in the window carries sequence numbers; asserted in `NoSequenceMeansNoSequenceClaim`, and `seq 1,` in `FormatNamesSourcesAndPhases` — `ingest_stats.cpp`, `test_ingest_stats.cpp` (31ebc28)
+- [x] (suggestion) stale "median" wording: `@param gap_factor`, the test file header, the cost measurement's comments — `ingest_stats.h`, `test_ingest_stats.cpp` (ea7ca35)
+
+### Verification (Rolling, this machine)
+- `make -j4 cube_bathymetry_node test_node_lifecycle test_ingest_stats` in `sensors_ws/build/cube_bathymetry`: built (only the existing Rolling `TRANSFORM_LISTENER_HEADER_DEPRECATION` warning)
+- `./test_ingest_stats`: `[  PASSED  ] 39 tests.` (36 before, plus 3 new)
+- `ROS_DOMAIN_ID=87 ./test_node_lifecycle`: `[  PASSED  ] 68 tests.`
+- scratch `test_grid_window.cpp` with `(*helper_)` (restored from a scratchpad copy, not committed), `make -j4 test_grid_window`, `ROS_DOMAIN_ID=87 ./test_grid_window`: `[  PASSED  ] 23 tests.`
+- `ament_uncrustify` and `ament_cpplint` on ingest_stats.cpp, ingest_stats.h, test_ingest_stats.cpp, cube_bathymetry_node.hpp: no problems found
+- Not run: any Jazzy build (not possible here). Nothing pushed.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-01 10:14 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+
+**Branch**: feature/issue-188 at `d5555ed`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: whole-branch diff +2379/-115 in 9 files; vessel ingest path; round 3 scaled to the fix commits 1838a3f..ea7ca35)
+**Must-fix**: 0 | **Suggestions**: 1
+**Round**: 3 | **Ship**: recommended — no must-fix findings; the one suggestion is README text
+
+Scope: round 2's fixes. `1838a3f`: `period()` cannot divide by zero or fall back in practice (intervals are all > 0 and the upper quartile is one of them, so at least 75 % pass the gap_factor cut; `known` and the re-learn both keep >= 8 intervals, so `period()` never sees an empty set); `interval / period` is finite and far below SIZE_MAX for any real stamp, so the cast is safe (ASan/UBSan clean). Simulated against the library (scratch program, compared with the `9adddc7` version, removed): identical to round 2 in every jitter case, so "at least one per gap" adds no false WARN; false gaps begin only at uniform stamp jitter of about +-0.7 T or Gaussian sigma 0.2 T (9 of 2000 windows), the same as before. A pause taken in before the period is known no longer hides a later hole (1 lost: est 0 before, 1 now; 4 lost: 0 before, 4 now). Unchanged and still right: a burst of 5 (est 5), a rate step down (8 gaps, one re-learn, period 0.2), a step up (clean), 1+1 alternating after a uniform period (one re-learn, period 0.15), a 60 s pause (est 600, one WARN window). `d3b4821`: `clear()` zeroes `window_start_ns_` and `last_callback_ns_`; `take(steadyNowNs())` returns an empty report (no sources, no received, no busy), seeds `window_start_ns_` and leaves `last_callback_ns_` 0, so the first cloud neither restarts the window nor makes a callback gap; the callback records only in ACTIVE, which on_activate precedes; the timer is created fresh on each activation, so the first window is about one interval. `31ebc28`: the headline prints `n/a` exactly when no source in the window has a sequence number, the per-source WARN rule for unsequenced stamp gaps is unchanged, and a sequenced source with no loss prints `0`. No Jazzy-specific API in the new code (`std::any_of`, `std::to_string`, headers already included). Ran on Rolling: `make -j4 cube_bathymetry_node test_node_lifecycle test_ingest_stats`; `test_ingest_stats` 39 passed; `test_node_lifecycle` (`ROS_DOMAIN_ID=87`) 68 passed; cppcheck clean. Not run: any Jazzy build; `test_grid_window` (no change to it this round); `ament_uncrustify`/`ament_cpplint` (not installed in this shell; the fix pass ran them clean). Cross-model: codex and gemini completed. Their items were judged not worth a finding: unbounded maps (issue 189), the 10, 12, 11 reorder, the backward stamp high-water mark, the shallow-queue stall, log escaping (all judged in round 2); a numbered and an unnumbered publisher on one frame_id (the subscriber's rmw fills the sequence number, so one subscription sees all or none, intra-process aside, which is a part 3 note); an infinite ratio or stamp and an infinite gap_factor (stamps come from integer fields, periods are positive, and the node default-constructs IngestStats); no flush of the last window on deactivate, `n/a` for an empty queue wait, and `count(name, 0)` (no caller passes 0): refinements, not this round's scope.
+
+### Findings
+- [ ] (suggestion) A single lost cloud on a jittery source is often missed: an interval of 2 T against a cut of 1.8 x the upper quartile. Simulated, one lost cloud at 10 Hz is detected 2000/2000 at +-0.05 T uniform stamp jitter, 1660/2000 at +-0.1 T, 1190/2000 at +-0.15 T, and 867/2000 at +-0.2 T (bursts of 2 or more are seen). This behaviour predates this round, and it affects only sources without sequence numbers. Round 2's entry said one lost cloud was counted exactly; that holds only for small jitter. Add it to the README's "What it cannot tell" — `README.md` (est. missing by stamp gaps)
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 10:21 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: proceed
+
+Part 2. Round 3 of the pre-push review approved the branch (0 must-fix, 1 suggestion). Asked: "Push it and open the pull request to `jazzy` now, or hold it for the local CI like camp?", stating that the tests pass on Rolling here and that Jazzy has never compiled it. Owner's answer: "Push and open the PR (Recommended)".
+
+Asked which level a stall with nothing lost should get; owner's answer: "INFO when nothing was lost". Made by the host before the push in one commit after the review (`warrants_warning()` no longer counts stalls; three tests and the README follow; the round-3 README suggestion about a single lost cloud on a jittery source is in the same commit). Locally on Rolling afterwards: test_ingest_stats 39 passed, test_node_lifecycle 68 passed, ament_cpplint and ament_uncrustify clean on the touched files. This commit has had no review round.
+
+Asked whether to add two items to follow-up issue #189 (report sources and publisher cursors never pruned; `ingest_report_interval` accepts 1 ms); owner's answer: "Add to #189".
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 12:28 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: merge
+**Decision**: proceed
+
+Part 2, pull request #191. CI's Jazzy job passed on the pushed head (55 of 55 test programs; test_ingest_stats 39, test_grid_window 23): the first Jazzy compile of this part. No PR-mode review round was run; `f3ce79c` (a stall that lost nothing is an INFO line) had no review beyond CI, and the owner was told so. Asked: "Merge it?" Owner's answer: "Merge now (Recommended)".
+
+## Merge (report-only)
+**Status**: complete
+**When**: 2026-12-01 12:28 -05:00
+**By**: merge_pr.sh (Claude Code Agent)
+
+**PR**: #191 at `65390bd`
+**Mode**: enforce
+**Scope**: package
+**Conditions**: latest Integrated Review entry is at `4a7e336`, not the PR head `65390bd` (stale review: touches `README.md`, which is not a merge-time document file)

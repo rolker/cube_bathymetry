@@ -47,11 +47,13 @@
 #include "grid_map_msgs/msg/grid_map.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rmw/features.h"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
 #include "tf2_ros/static_transform_broadcaster.h"
 
 #include "cube_bathymetry_node.hpp"
+#include "cube_bathymetry/ingest_stats.h"
 #include "marine_autonomy/gz4d_geo.h"
 
 // Friend of CubeBathymetry (declared in the node header).
@@ -101,6 +103,10 @@ struct CubeBathymetryTestAccess
       case CubeBathymetry::PingTransform::kNone: return "none";
     }
     return "?";
+  }
+  static cube::IngestReport takeIngestReport(CubeBathymetry & n)
+  {
+    return n.ingest_stats_.take(CubeBathymetry::steadyNowNs());
   }
 };
 
@@ -659,4 +665,106 @@ TEST_F(GridWindow, StaticChainIsNeverDroppedAsOld)
   deliver("sensor_a", kLonA, 10.0);
   EXPECT_GT(residentTiles(), 0u);
   EXPECT_EQ(droppedOld(), 0u);
+}
+
+// Clouds published on the real `soundings` topic reach the drop/lag accounting with
+// their rmw message info: every one counted under its frame_id, none reported
+// missing, and (on an rmw that numbers samples, as Fast DDS does) the sequence
+// numbers in use.
+TEST_F(GridWindow, PublishedSoundingsReachTheIngestStats)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("soundings_queue_depth", 50)});
+  auto pub = helper_->create_publisher<sensor_msgs::msg::PointCloud2>(
+    "/soundings", rclcpp::SensorDataQoS());
+  // Wait for the match, so no cloud is published before the reader exists.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (pub->get_subscription_count() == 0 && std::chrono::steady_clock::now() < deadline) {
+    spin(std::chrono::milliseconds(20));
+  }
+  ASSERT_GT(pub->get_subscription_count(), 0u);
+  CubeBathymetryTestAccess::takeIngestReport(*node_);   // start a clean window
+
+  constexpr int kClouds = 20;
+  for (int i = 0; i < kClouds; ++i) {
+    auto cloud = patchCloud("sensor_b", kLat, kLonB, 200.0 + 0.1 * i);
+    pub->publish(std::move(cloud));
+    spin(std::chrono::milliseconds(20));
+  }
+  spin(std::chrono::milliseconds(300));
+  const cube::IngestReport report = CubeBathymetryTestAccess::takeIngestReport(*node_);
+  EXPECT_EQ(report.received, static_cast<std::size_t>(kClouds));
+  ASSERT_EQ(report.sources.size(), 1u);
+  EXPECT_EQ(report.sources[0].source, "sensor_b");
+  EXPECT_EQ(report.sources[0].received, static_cast<std::size_t>(kClouds));
+  EXPECT_EQ(report.sequence_missing(), 0u);
+  EXPECT_EQ(report.sources[0].stamp_gaps, 0u);
+  EXPECT_EQ(report.queue_wait.count, static_cast<std::size_t>(kClouds))
+    << "the middleware should give a receipt time for every cloud";
+  RecordProperty("rmw_has_publication_sequence",
+    rmw_feature_supported(RMW_FEATURE_MESSAGE_INFO_PUBLICATION_SEQUENCE_NUMBER) ? 1 : 0);
+  RecordProperty("report", cube::formatIngestReport(report, 50, {}, {}));
+  if (rmw_feature_supported(RMW_FEATURE_MESSAGE_INFO_PUBLICATION_SEQUENCE_NUMBER)) {
+    EXPECT_TRUE(report.sources[0].has_sequence);
+  }
+}
+
+// A cloud the node takes and then drops whole is in the report as received AND
+// dropped, under its reason, never as missing: one older than the tf history (the
+// stale-cloud guard), one with no transform at all, one that cannot be read. A
+// cloud inside the history is ingested and not dropped. The line is then a WARN.
+TEST_F(GridWindow, DroppedCloudsShowInTheIngestReport)
+{
+  publishFrames();
+  startNode({});
+  feedDynamicPose("dyn_vessel", kLonA, 1000.0, 1020.0);  // the buffer keeps 1010 to 1020
+  auto pub = helper_->create_publisher<sensor_msgs::msg::PointCloud2>(
+    "/soundings", rclcpp::SensorDataQoS());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (pub->get_subscription_count() == 0 && std::chrono::steady_clock::now() < deadline) {
+    spin(std::chrono::milliseconds(20));
+  }
+  ASSERT_GT(pub->get_subscription_count(), 0u);
+  CubeBathymetryTestAccess::takeIngestReport(*node_);   // start a clean window
+
+  pub->publish(patchCloud("dyn_vessel", kLat, kLonA, 1005.0));   // pose pruned: dropped
+  spin(std::chrono::milliseconds(50));
+  pub->publish(patchCloud("dyn_vessel", kLat, kLonA, 1015.5));   // inside the history
+  spin(std::chrono::milliseconds(50));
+  pub->publish(patchCloud("nowhere", kLat, kLonA, 1015.5));      // no transform at all
+  spin(std::chrono::milliseconds(50));
+  auto unreadable = std::make_unique<sensor_msgs::msg::PointCloud2>();
+  unreadable->header.frame_id = "sensor_b";
+  unreadable->header.stamp = rclcpp::Time(int64_t{1}, RCL_SYSTEM_TIME);
+  sensor_msgs::PointCloud2Modifier modifier(*unreadable);
+  modifier.setPointCloud2FieldsByString(1, "xyz");   // no uncertainty fields
+  modifier.resize(4);
+  pub->publish(std::move(unreadable));
+  spin(std::chrono::milliseconds(300));
+
+  const cube::IngestReport report = CubeBathymetryTestAccess::takeIngestReport(*node_);
+  RecordProperty("report", cube::formatIngestReport(report, 100, {}, {}));
+  EXPECT_EQ(report.received, 4u);
+  EXPECT_EQ(report.sequence_missing(), 0u) << "a cloud the node took is not missing";
+  const auto source = [&report](const std::string & name) {
+      for (const auto & s : report.sources) {
+        if (s.source == name) {
+          return s;
+        }
+      }
+      ADD_FAILURE() << "no source " << name;
+      return cube::SourceReport{};
+    };
+  const cube::SourceReport vessel = source("dyn_vessel");
+  EXPECT_EQ(vessel.received, 2u);
+  EXPECT_EQ(vessel.dropped_older_than_tf, 1u);
+  EXPECT_EQ(vessel.dropped(), 1u) << "the cloud inside the history is not dropped";
+  EXPECT_EQ(source("nowhere").received, 1u);
+  EXPECT_EQ(source("nowhere").dropped_no_transform, 1u);
+  EXPECT_EQ(source("sensor_b").received, 1u);
+  EXPECT_EQ(source("sensor_b").dropped_unreadable, 1u);
+  EXPECT_EQ(report.dropped(), 3u);
+  EXPECT_TRUE(report.warrants_warning());
+  EXPECT_EQ(droppedOld(), 1u);
+  EXPECT_GT(residentTiles(), 0u);
 }

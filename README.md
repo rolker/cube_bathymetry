@@ -110,6 +110,7 @@ check that line in a vessel's launch log.
 | Parameter | Type / default | When read | What it does |
 |---|---|---|---|
 | `soundings_queue_depth` | int, **`100`** (was SensorDataQoS's 5) | configure; `read_only`; outside `[1, 10000]` falls back to the default with a WARN | Depth of the `soundings` subscription queue (`KEEP_LAST`, **best effort**). Clouds that arrive while the node's executor is busy wait here; once it is full the oldest is overwritten, silently. 100 is 2 to 5 s of one 20 to 50 Hz sonar. The four-boat demo (~35 clouds/s into one node) sets 200, about 5.7 s. |
+| `ingest_report_interval` | double seconds, **`30.0`** | configure; falls back like the other intervals | Cadence of the drop/lag report below (a wall timer, while `active`). |
 
 The subscription stays best effort on purpose: `detections_to_pointcloud` publishes best
 effort (`SensorDataQoS`), and a reliable reader does not match a best-effort writer at all.
@@ -139,6 +140,83 @@ latest transform the cloud was, the buffer's length and the number dropped since
 started. At start-up this drops only the clouds stamped before the pose source's first
 sample. A chain of static transforms never extrapolates, so it is never dropped; a static
 sensor mount under a dynamic vessel pose is decided by the vessel pose.
+
+Every `ingest_report_interval` the node logs one `Soundings ingest over ...` line (WARN when
+clouds were missing by publisher sequence, dropped by the node, or estimated missing from stamp
+gaps on a source without sequence numbers; INFO otherwise, also when the executor stalled
+and nothing was lost: stalls are counted in the line). No
+line is printed for a window in which no cloud arrived and only the periodic timers ran
+(`save`, `catalog`, `refresh_drain`, `disk_serve`): an idle node is silent, and the line comes
+back with the first cloud.
+
+- **missing by publisher seq**: exact. The clouds a publisher numbered that this subscription
+  never took, lost on the wire or overwritten in the queue. It needs an rmw that fills
+  `publication_sequence_number` (Fast DDS does; otherwise `n/a`), and it cannot see clouds
+  published before the first one taken. A publisher numbers every cloud it sends, whatever its
+  `frame_id`, so when one publisher carries several sources (a bag replay publishes every boat
+  through one publisher) a gap is counted under the source of the cloud that revealed it.
+- **dropped by the node**: exact. Whole clouds the node took (so they count as received, not
+  missing) and then dropped: older than the transform history (the guard above), no
+  transform `earth <- frame` at all, or unreadable (a missing field). Per source, by reason,
+  and the line is a WARN. Not counted: soundings dropped one by one inside a cloud that is
+  otherwise ingested (non-finite position or uncertainty; their own throttled WARN gives the
+  count), and clouds that arrive while the node is not `active` (not recorded at all).
+- **est. missing by stamp gaps**: a heuristic. Header-stamp intervals longer than 1.8 times
+  the upper quartile of the source's recent intervals, and the clouds they imply at the mean
+  time per cloud, at least one per gap (the mean leaves out intervals over 1.8 times the upper
+  quartile, such as a pause taken in before the period was known). A sonar that paused, or the
+  gap between two survey lines, looks the same, so for a source with sequence numbers (exact)
+  it is printed but does not make the line a WARN.
+  What it can tell: a hole in a steady cadence, including a multi-ping or dual-swath sonar's
+  short, long, short, long pattern (the long interval is the reference, so a whole lost pair
+  shows, a single lost cloud of a pair does not). When half or more of the last 16 intervals
+  are gaps, the source has a new cadence (a slower ping rate after a range or mode change, or a
+  multi-ping pattern that started later): the period is re-learned (`period re-learned` on the
+  source) after at most 8 false gaps, once. A regular pattern whose long interval comes less
+  often is never re-learned: fewer than one of every three intervals (three short and one long,
+  or rarer), or, when the pattern starts after another cadence was learned, fewer than one of
+  every two (two short and one long, or rarer). Each long interval is then a gap (they stay
+  under 8 of the last 16, and a gap is not taken as a period sample, so the upper quartile
+  never reaches them), and a source WITHOUT sequence numbers WARNs every window. The boats'
+  sonars number their clouds (Fast DDS), so there it only prints. What it cannot tell: a lost cloud from one never
+  produced; a quarter or more of the clouds lost at random, which is under-counted (the gaps
+  reach 8 of 16 by chance and are re-learned as the cadence: simulated at 10 Hz, 30 % loss is
+  estimated at about half the clouds lost and 40 % at about a quarter, though the line still
+  WARNs nearly every window without sequence numbers); a single lost cloud when the stamps
+  jitter (its interval is 2 periods against a cut of 1.8: simulated at 10 Hz, one lost cloud is
+  always seen at a jitter of 0.05 of the period, about 4 times in 5 at 0.1 and under half the
+  time at 0.2; two or more lost together are seen); and,
+  for about 48 intervals after the ping rate speeds up, a hole shorter than 1.8 old periods.
+  Only sequence numbers count those.
+- **queue wait**: from middleware receipt to the callback, which is the backlog in time;
+  `~N of depth D queued` is the worst wait times the arrival rate.
+- **callback busy**, and the **longest gap between callbacks** (a stalled executor, or simply
+  no traffic: read it with the message count) with the number of **executor stalls**: gaps over
+  0.5 s whose ending cloud had waited in the queue for more than half the gap, or for more than
+  0.5 s itself (a stall that overflowed the queue leaves only the newest clouds), so the
+  executor, not the traffic, made the gap. A sonar slower than 2 Hz or a paused one is not a stall.
+- what the rmw gives decides what can be measured. Fast DDS and `rmw_zenoh` give the time the
+  middleware received the cloud, on the system clock, and a publication sequence number: queue
+  wait, stalls and exact loss are all measured (the boats run Fast DDS). Cyclone DDS gives the
+  time the node took the cloud instead, and no sequence number: the queue wait reads about 0,
+  no stall is detected, and `missing by publisher seq` is `n/a`, which leaves the stamp
+  heuristic. Were an rmw to give no time at all (0), every gap over 0.5 s would count as a
+  stall.
+- per source (`frame_id`): count, sequence and stamp gaps, the period (mean time per cloud),
+  the longest interval, the clouds dropped by reason (when any), and the age
+  (`now - header.stamp`, node clock). The age compares this host's clock with the sonar
+  host's: a steady age that does not follow the queue wait is the offset between the two
+  clocks (time sync), not backlog. No offset between hosts enters the queue wait or the
+  callback gaps: the wait is on this host's system clock (the rmw's receive time is). A step
+  back of that clock between receipt and callback reads as no wait; a step forward there adds
+  the step to that cloud's wait, so for that window the queue wait max and `~N of depth` read
+  the step, and when that callback gap is over 0.5 s (a sonar at 2 Hz or slower, or the first
+  cloud after a pause) it counts as one executor stall. The callback gaps and the
+  report window are on this host's steady clock, which a clock step does not move.
+- after `||`, the publish side: each phase that ran on the executor (`publish`, `ca_grid`,
+  `tiles`, `evict`, and the `save`, `catalog`, `refresh_drain` and `disk_serve` timers) with
+  its count, mean and maximum. `callback busy` includes `publish` and `evict`, which run at the
+  end of the soundings callback.
 
 ## Starting a fresh sheet without restarting
 
