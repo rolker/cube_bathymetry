@@ -396,3 +396,11 @@ Asked: "Merge pull request 190 into `jazzy` with a merge commit, with F1 and F2 
 **Decision**: revise
 
 Pull request #190 (part 1) merged into `jazzy` as `e91433d`; the issue stays open (`Part of #188`, four parts remain). Asked: "cube_bathymetry part 2 (the ingest report, `e73ad6a`): shall I start its plan?" Owner's answer: "2 yes". The plan details only part 1, so it is refreshed for part 2: field commit `e73ad6a`, the soundings drop and lag report.
+
+## Plan Authored
+**Status**: complete
+**When**: 2026-12-01 08:01 -05:00
+**By**: Claude Code Agent (claude-sonnet-5-5)
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `5ad1473`
+
+Revision for part 2 (field `e73ad6a`, the soundings drop/lag report); part 1 marked delivered (#190, `e91433d`). Trial merge: four keep-both conflicts (CMakeLists test block, node.hpp after `lookupAtOrLatest`, two hunks of `test_grid_window.cpp`, README), no clash with part 1's guard because the field commit only wraps `pingCallback` in a new `soundingsCallback`. Plan adds a follow-up so guard drops (older than tf history, no transform) show per source in the report and trigger WARN, a review checklist for `e73ad6a` (including a likely false WARN for sonars slower than 2 Hz), and the Rolling check of `test_ingest_stats`.
