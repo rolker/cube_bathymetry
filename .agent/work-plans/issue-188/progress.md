@@ -372,7 +372,7 @@ CI: `ROS 2 Jazzy (industrial_ci)` passed in 13m10s at `4a7e336` (run 46555600563
 The one suggestion is valid: in `pingCallback` the `grid_publish_interval_s_` gate calls `publishBounded()`, which runs both `publishCaGrid` and `publishDirtyTiles` (the `~/tiles` publisher, node line 562), then `evictColdTiles()`; the README row (line 93) and the configure comment (node lines 419-423) say only `grid`. Left open for the owner: fix here or add to #189.
 
 ### Findings
-- [ ] (suggestion, Local Review @ `4a7e336`) `grid_publish_interval` also gates `~/tiles` dirty-tile publication (`publishBounded` -> `publishDirtyTiles`) and eviction, but its README row and the configure comment describe only `grid`; say that it sets the `~/tiles` cadence too — `README.md:93`, `cube_bathymetry/src/cube_bathymetry_node.hpp:419`
+- [x] (suggestion, Local Review @ `4a7e336`) `grid_publish_interval` also gates `~/tiles` dirty-tile publication (`publishBounded` -> `publishDirtyTiles`) and eviction, but its README row and the configure comment describe only `grid`; say that it sets the `~/tiles` cadence too — `README.md:93`, `cube_bathymetry/src/cube_bathymetry_node.hpp:419` (deferred: carried to issue 189 (owner, merge answer))
 
 ### False positives
 None.
