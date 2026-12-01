@@ -67,7 +67,8 @@ namespace cube
     std::int64_t callback_steady_ns = 0;
   };
 
-/// Count, sum and maximum of a duration, in seconds.
+/// Count, sum and maximum of a duration, in seconds. A duration can be negative
+/// (an age when the sender's clock is ahead); max_s is 0 only while count is 0.
   struct DurationSummary
   {
     std::size_t count = 0;

@@ -396,6 +396,25 @@ TEST(IngestStats, AgeIsNowMinusStamp)
   EXPECT_NEAR(s.age.mean(), 0.15, 1e-9);
 }
 
+// A sonar clock ahead of this host's gives negative ages: the maximum is the largest
+// of them, not 0, so the offset reads plainly in the line.
+TEST(IngestStats, NegativeAgesKeepTheirMaximum)
+{
+  cube::IngestStats stats;
+  auto a = sample("a", 10.0);
+  a.now_s = 9.7;
+  auto b = sample("a", 10.1);
+  b.now_s = 9.9;
+  stats.record(a);
+  stats.record(b);
+  const auto report = stats.take(kT0 + 11 * kSecond);
+  const auto & s = sourceIn(report, "a");
+  EXPECT_NEAR(s.age.max_s, -0.2, 1e-9);
+  EXPECT_NEAR(s.age.mean(), -0.25, 1e-9);
+  const std::string line = cube::formatIngestReport(report, 100, {}, {});
+  EXPECT_NE(line.find("age mean -250 max -200 ms"), std::string::npos) << line;
+}
+
 // Queue wait is callback entry minus middleware receipt; the backlog estimate is
 // the worst wait times the window's arrival rate.
 TEST(IngestStats, QueueWaitAndBacklog)

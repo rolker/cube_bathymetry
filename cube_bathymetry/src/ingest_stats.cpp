@@ -39,9 +39,11 @@ void DurationSummary::add(double seconds)
   if (!std::isfinite(seconds)) {
     return;
   }
+  // The first sample seeds the maximum: an all-negative series (a sonar clock
+  // ahead of this host's, for the age) must not read as max 0.
+  max_s = count == 0 ? seconds : std::max(max_s, seconds);
   ++count;
   sum_s += seconds;
-  max_s = std::max(max_s, seconds);
 }
 
 void PhaseTimings::add(const std::string & phase, double seconds)
