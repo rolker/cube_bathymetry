@@ -206,3 +206,32 @@ Not findings (deferred/owned by the owner per handoff): eviction tied to the pub
 - Scratch copy of test_grid_window.cpp with the one-line Rolling fix `(*helper_)`, compiled from the build's compile/link commands, never committed and deleted: `[==========] 20 tests from 3 test suites ran.` `[  PASSED  ] 20 tests.`
 - Mutation restoring the old rule (no Backward catch, drop only at >= cache length): `NewerCloudKeepsTheFallbackAndStartUpCloudIsDropped`, `SinglePoseSampleDecidesBySide` and `CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain` FAIL; scratch header deleted.
 - ament_uncrustify and ament_cpplint clean on both changed source files.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-11-30 19:36 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: changes-requested
+
+**Branch**: feature/issue-188 at `b13afb0`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: whole-branch diff ~1240 lines; safety-relevant ingest guard on the collision-avoidance node's ping path; fix round reviewed at the whole-diff tier)
+**Must-fix**: 1 | **Suggestions**: 2
+**Round**: 2 | **Ship**: recommended — round 2: 1 mechanical must-fix (prev 1), not rising; fix and ship rather than another full round
+
+Specialists: static (ament_uncrustify, ament_cpplint, cppcheck on the node header and test: clean), governance, plan drift (none beyond the owner-requested guard, recorded at the plan checkpoint), adversarial by the lead (the round's focus: lookupForPing; not a separate fresh subagent this round), cross-model gemini + codex (both complete, EXIT=0). Rolling, not a gate: `make -j4 cube_bathymetry_node test_node_lifecycle` built, `test_node_lifecycle` 68 passed; scratch copy of test_grid_window.cpp with the one-line `(*helper_)` Rolling fix, compiled from the build's flags, 20 of 20 passed, scratch deleted. Jazzy not compiled here; no Jazzy compile concern found (`BackwardExtrapolationException`, `NoDataForExtrapolationException` in jazzy exceptions.hpp; `getCacheLength()` at jazzy buffer_core.hpp:314; lookupTransform throws by error code, buffer_core.cpp:806-818).
+
+tf2 spot-check (geometry2 `jazzy`, read-only): cache.cpp findClosest gives NoData for one stored sample at any other stamp, Backward for two or more and a stamp before the oldest, Forward after the newest; pruneList is relative to that edge's own newest. getLatestCommonTime takes min over non-static edges' newest (StaticCache returns TimePointZero, skipped). Both facts the rule rests on hold.
+
+Guard on ordinary inputs (handoff questions): (a) a pose a few hundred ms late is forward on the pose edge, so C < stamp and the fallback is kept; confirmed. Drops in a healthy boat are limited to clouds processed after a pose edge's first (or first-after-a->10 s-gap) sample but stamped before it: at start-up, the clouds stamped within the first fix's delivery latency (at 20 Hz and 300 ms, about 6), once per start and once per pose outage longer than the cache length. Clouds that arrive before any pose exists were already dropped by the old code (no transform). A pose that publishes once and again much later: clouds in between get the frozen-pose fallback (pre-existing, the drafted follow-up); when the second sample arrives after >10 s, only the clouds still queued that predate it are dropped. (b) A slow dynamic edge with one sample newer than the stamp drops only clouds stamped before that sample: a blip at each new sample of an edge slower than the cache length, not persistent. The field chain (mru_transform: earth->map, map->odom, map->base_link_north_up at position stamps; base_link_north_up->base_link at orientation stamps) has no such edge. (c) `earth` is the lookup target and the root of that chain; the argument needs only that earth is an ancestor of the cloud frame, which holds.
+
+Cross-model items judged not findings: eviction gated by grid_publish_interval and the 86400 s cap (gemini 2, codex 2: deferred, owner knows); unresolved window_frame publishing the full resident set (codex 3: round-1 suggestion decided as a distinct ERROR; same full-set fallback as before the first vessel fix); have_vessel_pos_ kept across reconfigure (gemini 5: false, adoptSession clears it at configure, node.hpp:2532); domain 87 (codex 5: closed at plan review, serial tests); read_only (gemini 6: owner's). Zero-stamped cloud (gemini 3, codex 4): stamp 0 is TimePointZero, so the latest pose is used; pre-existing (old lookupAtOrLatest did the same), not an ordinary input; add to the drafted follow-up, not a finding here.
+
+### Findings
+- [ ] (must-fix) Race between the two lookups: the TransformListener has its own spin thread (make_transform_listener.hpp:63), so a pose sample newer than the stamp can land between the forward-failing lookup at the stamp and the TimePointZero lookup; C > stamp then classifies an interpolable fresh cloud as older than history, drops it, counts it and logs a WARN pointing at time sync. Every cloud in the ordinary #36 case (pose slower than sonar) enters this window. Fix: when the first failure was not Backward and C > stamp, retry the lookup at the stamp once and use it if it succeeds — `cube_bathymetry/src/cube_bathymetry_node.hpp:3084` (gemini 1, codex 1, lead)
+- [ ] (suggestion) The mixed-chain test's 1018 s cloud asserts only the drop counter, which a `kNone` regression also passes; assert ingest (an untouched tile, or an ingest counter) — `cube_bathymetry/test/test_grid_window.cpp:551` (gemini 4, codex 6, lead)
+- [ ] (suggestion) Add a zero-stamped cloud (stamp 0 = TimePointZero, placed at the latest pose, also bypasses the publish throttle while the cursor is 0) to the drafted follow-up issue text — `cube_bathymetry/src/cube_bathymetry_node.hpp:3065` (gemini 3, codex 4)
+
+Start-up consequence for the owner (publish checkpoint): clouds stamped before the pose source's first sample but processed after it arrives are now dropped and counted, where the old code placed them with the first pose; in practice the few clouds in flight within the first fix's delivery latency (about 6 at 20 Hz and 300 ms), once per node start and again after any pose outage longer than 10 s.
+
+Note: cross-model left untracked review-gemini-*.md and review-codex-*.md in this folder.
