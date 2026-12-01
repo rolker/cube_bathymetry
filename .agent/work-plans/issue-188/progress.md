@@ -386,3 +386,13 @@ None.
 **Decision**: merge
 
 Asked: "Merge pull request 190 into `jazzy` with a merge commit, with F1 and F2 added to follow-up issue 189 as a comment?" (F1: `grid_publish_interval` also sets the `~/tiles` cadence but the README row and the configure comment describe only `grid`; F2: an unresolved explicit `window_frame` publishes the whole resident set as one dense grid, roughly 800 MB for two small patches 10 km apart at 1 m), with CI passing on `4a7e336`, Copilot not requested (out of quota), and the Codex cold read approved. Owner's answer: "Merge; carry F1 and F2 to issue 189 (Recommended)". Posted on issue 189 as a comment. Issue 188 stays open: four parts remain.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 07:58 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: plan
+**Decision**: revise
+
+Pull request #190 (part 1) merged into `jazzy` as `e91433d`; the issue stays open (`Part of #188`, four parts remain). Asked: "cube_bathymetry part 2 (the ingest report, `e73ad6a`): shall I start its plan?" Owner's answer: "2 yes". The plan details only part 1, so it is refreshed for part 2: field commit `e73ad6a`, the soundings drop and lag report.
