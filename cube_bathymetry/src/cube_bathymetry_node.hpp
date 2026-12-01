@@ -33,10 +33,12 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -1154,9 +1156,10 @@ private:
   double capture_spacing_scale_ = 0.71;
   int grid_cell_count_ = 25;
   rclcpp::Time last_grid_publish_time_;
-  // Soundings clouds pingCallback dropped because their stamp is older than the
-  // tf buffer's history (lookupForPing). Counted over the node's life; the
-  // throttled WARN carries the running total.
+  // Soundings clouds pingCallback dropped because their stamp is before the oldest
+  // pose sample held for some transform in their chain (lookupForPing): pruned
+  // from the tf buffer's history, or never received (start-up). Counted over the
+  // node's life; the throttled WARN carries the running total.
   std::uint64_t pings_dropped_older_than_tf_history_ = 0;
 
   // Last good map<-earth transform, cached so a publish-time TF miss reuses the
@@ -2977,7 +2980,7 @@ private:
   // an acceptable placement -- far better than dropping the ping and silently
   // emptying the grid. Mirrors detections_to_pointcloud (PR #33). Soundings
   // clouds go through lookupForPing instead, which keeps this rule but drops a
-  // cloud whose pose has aged out of the buffer.
+  // cloud stamped before the oldest pose sample held in its chain.
   bool lookupAtOrLatest(
     const std::string & target, const std::string & source,
     const rclcpp::Time & stamp, geometry_msgs::msg::TransformStamped & out)
@@ -3001,56 +3004,80 @@ private:
   enum class PingTransform
   {
     kFound,             ///< `out` holds the transform to place the cloud with
-    kOlderThanHistory,  ///< the cloud's pose has aged out of the tf buffer: drop it
+    kOlderThanHistory,  ///< stamped before the oldest sample of an edge: drop it
     kNone,              ///< no transform earth <- frame at all
   };
 
   /// earth <- @p source for a soundings cloud stamped @p stamp: lookupAtOrLatest's
-  /// rule (the exact stamp, else the latest transform), EXCEPT for a cloud whose
-  /// pose has already aged out of the buffer's history. Placing such a cloud with
-  /// the latest transform would put it where the vessel is NOW, with today's
-  /// heading, roll and pitch, and those wrong soundings would stay in the CUBE
-  /// hypotheses, the draft store and the `grid` window until a reset. A cloud
-  /// waits that long only when the node falls behind the stream (a long stall
-  /// with a deep soundings_queue_depth), so it is dropped and counted instead.
+  /// rule (the exact stamp, else the latest transform), EXCEPT for a cloud stamped
+  /// before the oldest sample some dynamic edge of the chain still holds. Placing
+  /// such a cloud with the latest transform would put it where the vessel is NOW,
+  /// with today's heading, roll and pitch, and those wrong soundings would stay in
+  /// the CUBE hypotheses, the draft store and the `grid` window until a reset. It
+  /// is dropped and counted instead.
   ///
-  /// Which side of the history the stamp is on is read from the buffer, not from
-  /// the exception text: after an extrapolation failure, the lookup at
-  /// TimePointZero returns the chain's latest common time. When the stamp is at
-  /// least the buffer's cache length (tf2's default 10 s) BEFORE that time, every
-  /// dynamic segment has pruned its samples from before the stamp (TimeCache
-  /// keeps newest - cache_length onwards): the pose existed and is gone. A stamp
-  /// newer than the latest time (a pose source slower than the sonar, start-up)
-  /// and a stamp less than one cache length older (the pose source started after
-  /// the cloud: the buffer is still short) keep the latest-transform fallback, as
-  /// before. A static-only chain never fails at any stamp, so it is never
+  /// The decision is per edge, read from tf2 and not from the exception text:
+  ///  - The lookup at the stamp walks the chain edge by edge and stops at the
+  ///    first edge that cannot serve it; tf2::BackwardExtrapolationException
+  ///    means that edge holds two or more samples and the stamp is before its
+  ///    oldest one. Dropped.
+  ///  - Any other extrapolation failure (forward on some edge, or an edge holding
+  ///    one sample: tf2::NoDataForExtrapolationException) falls back to the lookup
+  ///    at TimePointZero, which is at the chain's latest common time C, the
+  ///    minimum over the dynamic edges of their newest stamps. If C is AFTER the
+  ///    stamp, every edge's newest sample is after the stamp, so the edge that
+  ///    failed has none at or before it: the stamp is before that edge's oldest
+  ///    (or only) sample. Dropped. If C is before the stamp, the stamp is newer
+  ///    than the latest common pose (a pose source slower than the sonar, #36)
+  ///    and the latest transform is used, as before. A stamp that is backward on
+  ///    one edge and forward on another is caught either way: whichever tf2
+  ///    meets first, the lookup at C then fails too (C is before that edge's
+  ///    oldest sample), and the cloud is not placed.
+  ///
+  /// tf2 cannot tell a sample pruned from the buffer (the node fell behind the
+  /// stream, by up to the cache length on a fast edge) from one never received
+  /// (a cloud stamped before the first pose sample at start-up). Both are
+  /// dropped: in neither case is there a pose for the cloud, and the start-up
+  /// loss is at most the clouds queued before the pose source began. A
+  /// static-only chain never fails at any stamp (StaticCache), so it is never
   /// dropped. @p behind_s is set to how far the stamp is before the latest
-  /// transform when the fallback was needed (negative: after it).
+  /// common time when the fallback lookup succeeded (negative: after it), and to
+  /// NaN when it did not.
   PingTransform lookupForPing(
     const std::string & source, const rclcpp::Time & stamp,
     geometry_msgs::msg::TransformStamped & out, double & behind_s)
   {
-    behind_s = 0.0;
+    behind_s = std::numeric_limits<double>::quiet_NaN();
+    bool backward = false;
     try {
       out = tf_buffer_->lookupTransform("earth", source, stamp);
       return PingTransform::kFound;
+    } catch (const tf2::BackwardExtrapolationException &) {
+      backward = true;
     } catch (const tf2::ExtrapolationException &) {
-      // Outside the buffered window: decide below which side.
+      // Forward or single-sample: decided from the latest common time below.
     } catch (const tf2::TransformException &) {
       return PingTransform::kNone;
     }
+    bool have_latest = true;
     try {
       out = tf_buffer_->lookupTransform("earth", source, tf2::TimePointZero);
     } catch (const tf2::TransformException &) {
-      return PingTransform::kNone;
+      have_latest = false;
     }
-    const std::int64_t behind_ns =
-      rclcpp::Time(out.header.stamp).nanoseconds() - stamp.nanoseconds();
-    const std::int64_t history_ns =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(tf_buffer_->getCacheLength()).count();
-    behind_s = static_cast<double>(behind_ns) * 1e-9;
-    if (behind_ns >= history_ns) {
+    if (have_latest) {
+      const std::int64_t behind_ns =
+        rclcpp::Time(out.header.stamp).nanoseconds() - stamp.nanoseconds();
+      behind_s = static_cast<double>(behind_ns) * 1e-9;
+      if (behind_ns > 0) {
+        backward = true;
+      }
+    }
+    if (backward) {
       return PingTransform::kOlderThanHistory;
+    }
+    if (!have_latest) {
+      return PingTransform::kNone;
     }
     return PingTransform::kFound;
   }
@@ -3079,12 +3106,20 @@ private:
       ++pings_dropped_older_than_tf_history_;
       const double history_s = std::chrono::duration<double>(
         tf_buffer_->getCacheLength()).count();
+      std::ostringstream when;
+      if (std::isfinite(behind_s)) {
+        when << behind_s << " s before the latest transform earth <- " << msg->header.frame_id;
+      } else {
+        when << "before the oldest pose held for earth <- " << msg->header.frame_id <<
+          " (no latest transform either)";
+      }
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
         "Dropping a soundings cloud in " << msg->header.frame_id << " stamped " <<
-        behind_s << " s before the latest transform earth <- " << msg->header.frame_id <<
-        ": the tf buffer keeps " << history_s << " s, so its pose is gone and the "
-        "latest one would misplace it (" << pings_dropped_older_than_tf_history_ <<
-        " dropped so far). The node is falling behind the soundings stream.");
+        when.str() << ": it is older than the oldest sample of a transform in its chain "
+        "(the tf buffer keeps " << history_s << " s per transform), so there is no pose "
+        "for it and the latest one would misplace it (" << pings_dropped_older_than_tf_history_ <<
+        " dropped so far). Either the node is falling behind the soundings stream, or "
+        "the cloud predates the first pose received (start-up).");
       return;
     }
 

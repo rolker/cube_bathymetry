@@ -74,9 +74,11 @@ struct CubeBathymetryTestAccess
   }
   // Put a (dynamic) transform straight into the node's tf buffer, as its
   // listener would, without DDS timing.
-  static void addTransform(CubeBathymetry & n, const geometry_msgs::msg::TransformStamped & t)
+  static void addTransform(
+    CubeBathymetry & n, const geometry_msgs::msg::TransformStamped & t,
+    bool is_static = false)
   {
-    n.tf_buffer_->setTransform(t, "test_grid_window", false);
+    n.tf_buffer_->setTransform(t, "test_grid_window", is_static);
   }
   static std::uint64_t pingsDroppedOlderThanTfHistory(const CubeBathymetry & n)
   {
@@ -464,10 +466,10 @@ TEST_F(GridWindow, CloudOlderThanTfHistoryIsDroppedAndCounted)
   EXPECT_GT(residentTiles(), 0u) << "a cloud inside the tf history is ingested";
 }
 
-// The latest-transform fallback stays for the two ordinary extrapolations: a stamp
-// newer than the newest pose (a pose source slower than the sonar) and, at start-up,
-// a stamp before the first pose but by less than the buffer's length.
-TEST_F(GridWindow, NewerAndStartUpCloudsKeepTheLatestTransformFallback)
+// The latest-transform fallback stays for a stamp newer than the newest pose (a pose
+// source slower than the sonar). A start-up cloud stamped before the first pose sample
+// ever received has no pose either, however short the buffer still is: dropped.
+TEST_F(GridWindow, NewerCloudKeepsTheFallbackAndStartUpCloudIsDropped)
 {
   publishFrames();
   startNode({});
@@ -475,16 +477,78 @@ TEST_F(GridWindow, NewerAndStartUpCloudsKeepTheLatestTransformFallback)
   feedDynamicPose("dyn_b", kLonB, 1000.0, 1002.0);
 
   deliver("dyn_a", kLonA, 999.0);   // 3 s before the latest pose, before the first one
-  const std::size_t after_startup = residentTiles();
-  EXPECT_GT(after_startup, 0u) << "a start-up cloud keeps the latest-transform fallback";
+  EXPECT_EQ(residentTiles(), 0u) << "a cloud before the first pose is not placed";
+  EXPECT_EQ(droppedOld(), 1u);
 
   deliver("dyn_b", kLonB, 1005.0);  // 3 s after the newest pose
-  EXPECT_GT(residentTiles(), after_startup) << "a newer cloud keeps the latest-transform fallback";
-  EXPECT_EQ(droppedOld(), 0u);
+  EXPECT_GT(residentTiles(), 0u) << "a newer cloud keeps the latest-transform fallback";
+  EXPECT_EQ(droppedOld(), 1u);
+}
+
+// Start-up with a single pose sample (tf2 reports NoDataForExtrapolation, not
+// backward or forward, for any other stamp): a cloud before it is dropped, one after
+// it keeps the fallback.
+TEST_F(GridWindow, SinglePoseSampleDecidesBySide)
+{
+  publishFrames();
+  startNode({});
+  feedDynamicPose("dyn_one", kLonA, 1000.0, 1000.0);
+
+  deliver("dyn_one", kLonA, 999.5);
+  EXPECT_EQ(residentTiles(), 0u) << "a cloud before the only pose is not placed";
+  EXPECT_EQ(droppedOld(), 1u);
+
+  deliver("dyn_one", kLonA, 1000.5);
+  EXPECT_GT(residentTiles(), 0u) << "a cloud after the only pose keeps the fallback";
+  EXPECT_EQ(droppedOld(), 1u);
+}
+
+// Two dynamic transforms at different histories plus a static sensor mount:
+// earth -> dyn_odom lags (newest 1015, holds 1005..1015), dyn_odom -> dyn_base is
+// current (newest 1020, holds 1010..1020), dyn_base -> dyn_sonar is static. The
+// latest common time is 1015. A cloud at 1007 is inside the lagging transform's
+// history and only 8 s before the common time, but its vessel pose (dyn_base) has
+// been pruned: it must be dropped, not placed with the pose at 1015. This is also
+// the mixed dynamic-vessel / static-sensor chain.
+TEST_F(GridWindow, CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain)
+{
+  publishFrames();
+  startNode({});
+  auto edge = [](const std::string & parent, const std::string & child, double t_s) {
+      geometry_msgs::msg::TransformStamped t;
+      t.header.frame_id = parent;
+      t.child_frame_id = child;
+      t.header.stamp = rclcpp::Time(static_cast<int64_t>(t_s * 1e9), RCL_SYSTEM_TIME);
+      t.transform.rotation.w = 1.0;
+      return t;
+    };
+  for (double t = 1000.0; t <= 1015.0 + 1e-6; t += 1.0) {
+    auto odom = frameAt("dyn_odom", kLat, kLonA);
+    odom.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), RCL_SYSTEM_TIME);
+    CubeBathymetryTestAccess::addTransform(*node_, odom);
+  }
+  for (double t = 1000.0; t <= 1020.0 + 1e-6; t += 1.0) {
+    CubeBathymetryTestAccess::addTransform(*node_, edge("dyn_odom", "dyn_base", t));
+  }
+  CubeBathymetryTestAccess::addTransform(*node_, edge("dyn_base", "dyn_sonar", 0.0), true);
+
+  deliver("dyn_sonar", kLonA, 1007.0);  // before dyn_base's oldest (1010)
+  EXPECT_EQ(droppedOld(), 1u);
+  EXPECT_EQ(residentTiles(), 0u) << "a cloud whose vessel pose was pruned must not be placed";
+
+  deliver("dyn_sonar", kLonA, 1012.0);  // inside both histories: interpolated
+  EXPECT_EQ(droppedOld(), 1u);
+  const std::size_t inside = residentTiles();
+  EXPECT_GT(inside, 0u) << "a cloud inside every transform's history is ingested";
+
+  deliver("dyn_sonar", kLonA, 1018.0);  // after dyn_odom's newest: forward, fallback kept
+  EXPECT_EQ(droppedOld(), 1u) << "a newer cloud keeps the latest-transform fallback";
 }
 
 // A chain of static transforms never extrapolates, so an old stamp is never dropped
-// (every other test here stamps its clouds in 1970 against static frames).
+// (every other test here stamps its clouds in 1970 against static frames). The mixed
+// chain (dynamic vessel, static sensor) is CloudBeforeOneTransformsHistoryIsDropped-
+// InAMixedChain.
 TEST_F(GridWindow, StaticChainIsNeverDroppedAsOld)
 {
   publishFrames();
