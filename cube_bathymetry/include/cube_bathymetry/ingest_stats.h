@@ -57,6 +57,7 @@ namespace cube
   /// The node clock at callback entry (sim time under use_sim_time), seconds.
     double now_s = 0.0;
   /// System clock when the middleware received the message, ns; 0 when unknown.
+  /// Cyclone DDS puts the take time here, which makes the queue wait about 0.
     std::int64_t received_ns = 0;
   /// System clock at callback entry, ns.
     std::int64_t callback_ns = 0;
@@ -168,8 +169,11 @@ private:
   /// Callback gaps over the stall threshold that the executor caused: the
   /// message that ended the gap had waited in the queue for more than
   /// IngestStats::kStallQueueWaitFraction of the gap. A gap with no traffic
-  /// (a slow or paused sonar) is not a stall. Without a receipt time (the rmw
-  /// gives none) every gap over the threshold counts.
+  /// (a slow or paused sonar) is not a stall. The receipt time is the rmw's:
+  /// Fast DDS and rmw_zenoh give the middleware's receive time (system clock),
+  /// so stalls are measured; Cyclone DDS gives the take time, so the wait reads
+  /// about 0 and no stall is detected there. With no receipt time at all (0)
+  /// every gap over the threshold counts.
     std::size_t stalls = 0;
   /// Time spent inside the soundings callback (ingest only).
     DurationSummary callback_busy;

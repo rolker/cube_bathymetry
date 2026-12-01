@@ -178,12 +178,18 @@ back with the first cloud.
 - **callback busy**, and the **longest gap between callbacks** (a stalled executor, or simply
   no traffic: read it with the message count) with the number of **executor stalls**: gaps over
   0.5 s whose ending cloud had waited in the queue for more than half the gap, so the executor,
-  not the traffic, made the gap. A sonar slower than 2 Hz or a paused one is not a stall. On an
-  rmw that gives no receipt time every gap over 0.5 s counts.
-- per source (`frame_id`): count, sequence and stamp gaps, the period (mean time per cloud), the longest
-  interval, the clouds dropped by reason (when any), and the age (`now - header.stamp`, node
-  clock). The age compares this host's clock with the sonar host's: a steady age that does not
-  follow the queue wait is the offset between the two clocks (time sync), not backlog. Queue
+  not the traffic, made the gap. A sonar slower than 2 Hz or a paused one is not a stall.
+- what the rmw gives decides what can be measured. Fast DDS and `rmw_zenoh` give the time the
+  middleware received the cloud, on the system clock, and a publication sequence number: queue
+  wait, stalls and exact loss are all measured (the boats run Fast DDS). Cyclone DDS gives the
+  time the node took the cloud instead, and no sequence number: the queue wait reads about 0,
+  no stall is detected, and `missing by publisher seq` is `n/a`, which leaves the stamp
+  heuristic. Were an rmw to give no time at all (0), every gap over 0.5 s would count as a
+  stall.
+- per source (`frame_id`): count, sequence and stamp gaps, the period (mean time per cloud),
+  the longest interval, the clouds dropped by reason (when any), and the age
+  (`now - header.stamp`, node clock). The age compares this host's clock with the sonar
+  host's: a steady age that does not follow the queue wait is the offset between the two clocks (time sync), not backlog. Queue
   wait and the callback gaps are both on this host's system clock, so no offset enters them.
 - after `||`, the publish side: each phase that ran on the executor (`publish`, `ca_grid`,
   `tiles`, `evict`, and the `save`, `catalog`, `refresh_drain` and `disk_serve` timers) with
