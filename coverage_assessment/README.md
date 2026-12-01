@@ -145,8 +145,9 @@ too, when it carries soundings stamped before this reset (the CUBE's soundings q
 costs nothing, because the CUBE sends every resident tile of its window again on every
 cycle. The ignored grids are counted (`from before a reset ignored` in the 10 s status
 line, cumulative like the other counters), logged per source (INFO; a WARN when a grid is
-stamped more than 60 s before the reset, which suggests a source on another clock, whose
-grids would be ignored until one is stamped after the reset), and the source logs `first
+stamped more than 60 s before the reset: a source on another clock, whose grids would be
+ignored until one is stamped after the reset, or a source on the right clock whose sheet
+last changed more than 60 s before the reset, for example a CUBE that was not reset), and the source logs `first
 grid from after the reset; N grid(s) from before the reset ignored` when its gate clears. A
 grid with a zero stamp is never ignored (it says nothing about when it was built). The gate
 also clears, with a WARN, when the node clock reads earlier than the reset (it was set back:
@@ -156,6 +157,15 @@ logs a WARN when a source's latest grid is stamped after the reset (its stamps a
 this node's clock and an old grid may pass). A reset while inactive arms the gate too (the
 grid subscriptions are not lifecycle managed, so grids are folded in while inactive). A
 `configure` builds every source from nothing, without a gate.
+
+A reset of this node alone (the CUBE not reset) restarts the score from the CUBE's current
+`grid` window (`ca_window_radius_m` around the boat, not its whole sheet) on the next ping
+that changes a tile: the CUBE publishes `grid` only after a ping, stamped with the latest
+ping that changed its sheet. Until then the source scores 0, and its grids stay ignored as
+long as their stamps stay before the reset: pings that change no tile, or a source whose
+clock is behind this node's (a bag replayed without `use_sim_time`). Nothing in the
+`coverage_assessment` message tells "reset, waiting for a fresh grid" from "no data"; the
+log lines and the status-line count above do.
 
 **It refuses when the map frame has moved** since the raster georeference was captured
 (`success: false`, nothing changed), because the service keeps the georeference and so
