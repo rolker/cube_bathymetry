@@ -376,3 +376,13 @@ The one suggestion is valid: in `pingCallback` the `grid_publish_interval_s_` ga
 
 ### False positives
 None.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 07:48 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: findings
+**Decision**: merge
+
+Asked: "Merge pull request 190 into `jazzy` with a merge commit, with F1 and F2 added to follow-up issue 189 as a comment?" (F1: `grid_publish_interval` also sets the `~/tiles` cadence but the README row and the configure comment describe only `grid`; F2: an unresolved explicit `window_frame` publishes the whole resident set as one dense grid, roughly 800 MB for two small patches 10 km apart at 1 m), with CI passing on `4a7e336`, Copilot not requested (out of quota), and the Codex cold read approved. Owner's answer: "Merge; carry F1 and F2 to issue 189 (Recommended)". Posted on issue 189 as a comment. Issue 188 stays open: four parts remain.
