@@ -868,8 +868,10 @@ public:
     double stamp = 50.0;
     for (int i = 0; i < 6; ++i) {
       ping("sensor_b", kLonB, stamp);
+      waitForWorkerIdle();
       stamp += 0.6;
       ping("sensor_a", kLonA, stamp);
+      waitForWorkerIdle();
       stamp += 0.6;
     }
     spin(std::chrono::milliseconds(500));
@@ -881,6 +883,24 @@ public:
     exe_.remove_node(node_->get_node_base_interface());
     node_.reset();
     return run;
+  }
+
+  // ping() returns when the cycle's `grid` arrives, which can come from a job
+  // holding only the `grid` part while the cycle's ~/tiles part still waits. The
+  // next cycle's parts would then merge into it and send its tiles in another
+  // order than inline, so each cycle is let finish before the next cloud. Spins
+  // until the worker is idle or 5 s pass; at once without a worker.
+  void waitForWorkerIdle()
+  {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!CubeBathymetryTestAccess::publishWorkerIdle(*node_) &&
+      std::chrono::steady_clock::now() < end)
+    {
+      exe_.spin_some(std::chrono::milliseconds(10));
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_))
+      << "the publish worker did not finish the cycle";
   }
 };
 
