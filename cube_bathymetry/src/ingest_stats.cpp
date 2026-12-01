@@ -122,22 +122,27 @@ IngestStats::IngestStats(
 {
 }
 
-double IngestStats::median(const std::deque<double> & values) const
+double IngestStats::upperQuartile(const std::deque<double> & values)
 {
   if (values.empty()) {
     return 0.0;
   }
   std::vector<double> v(values.begin(), values.end());
-  const std::size_t mid = v.size() / 2;
-  std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(mid), v.end());
-  double m = v[mid];
-  if (v.size() % 2 == 0) {
-    // Even count: the mean of the two middle values.
-    const double lower = *std::max_element(
-      v.begin(), v.begin() + static_cast<std::ptrdiff_t>(mid));
-    m = 0.5 * (m + lower);
+  const std::size_t k = std::min(v.size() - 1, (3 * v.size()) / 4);
+  std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(k), v.end());
+  return v[k];
+}
+
+double IngestStats::mean(const std::deque<double> & values)
+{
+  if (values.empty()) {
+    return 0.0;
   }
-  return m;
+  double sum = 0.0;
+  for (double v : values) {
+    sum += v;
+  }
+  return sum / static_cast<double>(values.size());
 }
 
 void IngestStats::record(const IngestSample & sample)
@@ -190,30 +195,59 @@ void IngestStats::record(const IngestSample & sample)
     }
   }
 
-  // Heuristic gap detection from header stamps against the median period.
+  // Heuristic gap detection from header stamps: an interval longer than
+  // gap_factor x the upper quartile of the recent intervals is a gap, and the
+  // clouds it implies are counted against the mean interval.
   if (state.have_stamp) {
     const double interval = sample.stamp_s - state.last_stamp_s;
     if (!(interval > 0.0)) {
       ++w.stamp_not_advancing;
     } else {
       w.max_interval_s = std::max(w.max_interval_s, interval);
-      const double period = state.intervals.size() >= min_intervals_ ?
-        median(state.intervals) : 0.0;
+      const bool known = state.intervals.size() >= min_intervals_;
       bool is_gap = false;
-      if (period > 0.0 && interval > gap_factor_ * period) {
+      if (known && interval > gap_factor_ * upperQuartile(state.intervals)) {
         is_gap = true;
         ++w.stamp_gaps;
-        const double ratio = std::round(interval / period);
+        const double ratio = std::round(interval / mean(state.intervals));
         if (ratio > 1.0) {
           w.stamp_estimated_missing += static_cast<std::size_t>(ratio) - 1;
         }
       }
-      // A gap is not a period sample: one outage must not drag the median up
+      // A gap is not a period sample: one outage must not drag the period up
       // and hide the next one.
       if (!is_gap) {
         state.intervals.push_back(interval);
         while (state.intervals.size() > period_window_) {
           state.intervals.pop_front();
+        }
+      }
+      // Re-learn: when gaps are half or more of the recent intervals, they are
+      // the source's new cadence (a slower ping rate, or a multi-ping pattern
+      // that started after the period was learned), not loss. Start over from
+      // the intervals since the first of those gaps.
+      if (known) {
+        state.recent.push_back({interval, is_gap});
+        if (state.recent.size() > 2 * kRelearnAfterGaps) {
+          state.recent.pop_front();
+        }
+        std::size_t gaps = 0;
+        for (const auto & r : state.recent) {
+          gaps += r.second ? 1 : 0;
+        }
+        if (gaps >= kRelearnAfterGaps) {
+          auto first_gap = std::find_if(
+            state.recent.begin(), state.recent.end(),
+            [](const std::pair<double, bool> & r) {return r.second;});
+          state.intervals.clear();
+          for (auto it = first_gap; it != state.recent.end(); ++it) {
+            state.intervals.push_back(it->first);
+          }
+          while (state.intervals.size() > period_window_) {
+            state.intervals.pop_front();
+          }
+          state.recent.clear();
+          ++w.period_relearned;
         }
       }
     }
@@ -265,7 +299,7 @@ IngestReport IngestStats::take(std::int64_t now_ns)
     SourceState & state = entry.second;
     SourceReport w = state.window;
     w.source = entry.first;
-    w.period_s = state.intervals.size() >= min_intervals_ ? median(state.intervals) : 0.0;
+    w.period_s = state.intervals.size() >= min_intervals_ ? mean(state.intervals) : 0.0;
     report.sources.push_back(std::move(w));
     state.window = SourceReport{};
   }
@@ -359,6 +393,9 @@ std::string formatIngestReport(
     out << ", stamp gaps " << s.stamp_gaps << " (~" << s.stamp_estimated_missing <<
       " msgs; period " << (s.period_s > 0.0 ? fixed(s.period_s, 3) + " s" : "unknown") <<
       ", longest " << fixed(s.max_interval_s, 3) << " s)";
+    if (s.period_relearned > 0) {
+      out << ", period re-learned";
+    }
     if (s.stamp_not_advancing > 0) {
       out << ", " << s.stamp_not_advancing << " stamps not advancing";
     }

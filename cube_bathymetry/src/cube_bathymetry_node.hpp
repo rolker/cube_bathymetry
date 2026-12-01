@@ -3238,7 +3238,8 @@ private:
   ///    rmw that fills publication_sequence_number (Fast DDS does; "n/a"
   ///    otherwise). It cannot see clouds published before the first one taken.
   ///  - "est. missing by stamp gaps": HEURISTIC, from header stamps against the
-  ///    source's median period; it also counts a sonar that paused, so it makes
+  ///    source's recent intervals (cube::IngestStats, re-learned when the
+  ///    cadence changes); it also counts a sonar that paused, so it makes
   ///    the line a WARN only for a source without sequence numbers.
   ///  - queue wait: middleware receipt to callback entry, the backlog in time;
   ///    "~N of depth D queued" is that times the arrival rate.

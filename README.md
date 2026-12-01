@@ -161,9 +161,18 @@ back with the first cloud.
   otherwise ingested (non-finite position or uncertainty; their own throttled WARN gives the
   count), and clouds that arrive while the node is not `active` (not recorded at all).
 - **est. missing by stamp gaps**: a heuristic. Header-stamp intervals longer than 1.8 times
-  the source's median period, and the clouds they imply. A sonar that paused, or the gap
-  between two survey lines, looks the same, so for a source with sequence numbers (exact) it is
-  printed but does not make the line a WARN.
+  the upper quartile of the source's recent intervals, and the clouds they imply at the mean
+  time per cloud. A sonar that paused, or the gap between two survey lines, looks the same, so
+  for a source with sequence numbers (exact) it is printed but does not make the line a WARN.
+  What it can tell: a hole in a steady cadence, including a multi-ping or dual-swath sonar's
+  short, long, short, long pattern (the long interval is the reference, so a whole lost pair
+  shows, a single lost cloud of a pair does not). When half or more of the last 16 intervals
+  are gaps, the source has a new cadence (a slower ping rate after a range or mode change, or a
+  multi-ping pattern that started later): the period is re-learned (`period re-learned` on the
+  source) after at most 8 false gaps, once. What it cannot tell: a lost cloud from one never
+  produced; sustained loss of half the clouds or more, which it learns as the cadence; and,
+  for about 48 intervals after the ping rate speeds up, a hole shorter than 1.8 old periods.
+  Only sequence numbers count those.
 - **queue wait**: from middleware receipt to the callback, which is the backlog in time;
   `~N of depth D queued` is the worst wait times the arrival rate.
 - **callback busy**, and the **longest gap between callbacks** (a stalled executor, or simply
@@ -171,7 +180,7 @@ back with the first cloud.
   0.5 s whose ending cloud had waited in the queue for more than half the gap, so the executor,
   not the traffic, made the gap. A sonar slower than 2 Hz or a paused one is not a stall. On an
   rmw that gives no receipt time every gap over 0.5 s counts.
-- per source (`frame_id`): count, sequence and stamp gaps, the median period, the longest
+- per source (`frame_id`): count, sequence and stamp gaps, the period (mean time per cloud), the longest
   interval, the clouds dropped by reason (when any), and the age (`now - header.stamp`, node
   clock). The age compares this host's clock with the sonar host's: a steady age that does not
   follow the queue wait is the offset between the two clocks (time sync), not backlog. Queue

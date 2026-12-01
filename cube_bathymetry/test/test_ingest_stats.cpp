@@ -164,7 +164,7 @@ TEST(IngestStats, NoSequenceMeansNoSequenceClaim)
 }
 
 // A steady 10 Hz source with one 0.3 s hole: one gap, two messages estimated missing.
-TEST(IngestStats, StampGapAgainstTheMedianPeriod)
+TEST(IngestStats, StampGapAgainstThePeriod)
 {
   cube::IngestStats stats;
   double t = 0.0;
@@ -179,8 +179,132 @@ TEST(IngestStats, StampGapAgainstTheMedianPeriod)
   const auto & s = sourceIn(report, "a");
   EXPECT_EQ(s.stamp_gaps, 1u);
   EXPECT_EQ(s.stamp_estimated_missing, 2u);
-  EXPECT_NEAR(s.period_s, 0.1, 1e-9) << "the gap must not drag the median up";
+  EXPECT_NEAR(s.period_s, 0.1, 1e-9) << "the gap must not drag the period up";
+  EXPECT_EQ(s.period_relearned, 0u) << "one outage is not a new cadence";
   EXPECT_NEAR(s.max_interval_s, 0.3, 1e-9);
+}
+
+// The ping rate slows past the gap factor (a range or mode change): 10 Hz, then 4 Hz.
+// The first kRelearnAfterGaps slow intervals are gaps; then the period is re-learned
+// and the next window is clean.
+TEST(IngestStats, SlowerPingRateIsRelearned)
+{
+  cube::IngestStats stats;
+  double t = 0.0;
+  for (int i = 0; i < 30; ++i, t += 0.1) {
+    stats.record(sample("a", t));
+  }
+  for (int i = 0; i < 40; ++i, t += 0.25) {
+    stats.record(sample("a", t));
+  }
+  const auto first = stats.take(kT0 + 20 * kSecond);
+  const auto & a = sourceIn(first, "a");
+  EXPECT_EQ(a.stamp_gaps, cube::IngestStats::kRelearnAfterGaps);
+  EXPECT_EQ(a.period_relearned, 1u);
+  EXPECT_NEAR(a.period_s, 0.25, 1e-9);
+  EXPECT_NE(cube::formatIngestReport(first, 100, {}, {}).find("period re-learned"),
+    std::string::npos);
+
+  for (int i = 0; i < 40; ++i, t += 0.25) {
+    stats.record(sample("a", t));
+  }
+  const auto second = stats.take(kT0 + 40 * kSecond);
+  EXPECT_EQ(sourceIn(second, "a").stamp_gaps, 0u);
+  EXPECT_EQ(sourceIn(second, "a").period_relearned, 0u);
+  EXPECT_FALSE(second.warrants_warning()) << "no WARN every window without sequence numbers";
+
+  // A real hole at the new rate is still found: one 4 Hz cloud missing.
+  t += 0.25;
+  for (int i = 0; i < 5; ++i, t += 0.25) {
+    stats.record(sample("a", t));
+  }
+  const auto third = stats.take(kT0 + 50 * kSecond);
+  EXPECT_EQ(sourceIn(third, "a").stamp_gaps, 1u);
+  EXPECT_EQ(sourceIn(third, "a").stamp_estimated_missing, 1u);
+}
+
+// The ping rate speeds up (10 Hz, then 25 Hz): no false gap while the period
+// follows it down, and once the faster intervals fill the window a hole at the new
+// rate is found and counted at the new rate.
+TEST(IngestStats, FasterPingRateIsFollowed)
+{
+  cube::IngestStats stats;
+  double t = 0.0;
+  for (int i = 0; i < 30; ++i, t += 0.1) {
+    stats.record(sample("a", t));
+  }
+  for (int i = 0; i < 70; ++i, t += 0.04) {
+    stats.record(sample("a", t));
+  }
+  const auto first = stats.take(kT0 + 10 * kSecond);
+  EXPECT_EQ(sourceIn(first, "a").stamp_gaps, 0u);
+  EXPECT_NEAR(sourceIn(first, "a").period_s, 0.04, 1e-9);
+
+  t += 0.08;   // two 25 Hz clouds missing
+  for (int i = 0; i < 5; ++i, t += 0.04) {
+    stats.record(sample("a", t));
+  }
+  const auto second = stats.take(kT0 + 12 * kSecond);
+  const auto & a = sourceIn(second, "a");
+  EXPECT_EQ(a.stamp_gaps, 1u);
+  EXPECT_EQ(a.stamp_estimated_missing, 2u);
+  EXPECT_EQ(a.period_relearned, 0u);
+}
+
+// A dual-swath or multi-ping sonar publishes pairs: short, long, short, long. The
+// upper quartile is the long interval, so the long half is not a gap, the period
+// is the mean time per cloud, and a whole lost pair is still found.
+TEST(IngestStats, AlternatingIntervalsAreNotGaps)
+{
+  cube::IngestStats stats;
+  double t = 0.0;
+  for (int i = 0; i < 50; ++i, t += 0.2) {
+    stats.record(sample("a", t));
+    stats.record(sample("a", t + 0.01));
+  }
+  const auto first = stats.take(kT0 + 10 * kSecond);
+  EXPECT_EQ(sourceIn(first, "a").stamp_gaps, 0u);
+  EXPECT_NEAR(sourceIn(first, "a").period_s, 0.1, 1e-6);
+  EXPECT_FALSE(first.warrants_warning());
+
+  t += 0.2;   // one pair lost
+  for (int i = 0; i < 5; ++i, t += 0.2) {
+    stats.record(sample("a", t));
+    stats.record(sample("a", t + 0.01));
+  }
+  const auto second = stats.take(kT0 + 12 * kSecond);
+  const auto & a = sourceIn(second, "a");
+  EXPECT_EQ(a.stamp_gaps, 1u);
+  EXPECT_GE(a.stamp_estimated_missing, 2u);
+  EXPECT_LE(a.stamp_estimated_missing, 3u) << "an estimate against the mean per cloud";
+}
+
+// The same pairs starting after a uniform 10 Hz period was learned: the long half
+// are gaps until kRelearnAfterGaps of them, then the pattern is re-learned and the
+// next window counts none.
+TEST(IngestStats, AlternatingIntervalsAfterAUniformPeriodAreRelearned)
+{
+  cube::IngestStats stats;
+  double t = 0.0;
+  for (int i = 0; i < 30; ++i, t += 0.1) {
+    stats.record(sample("a", t));
+  }
+  for (int i = 0; i < 30; ++i, t += 0.2) {
+    stats.record(sample("a", t));
+    stats.record(sample("a", t + 0.005));
+  }
+  const auto first = stats.take(kT0 + 10 * kSecond);
+  EXPECT_EQ(sourceIn(first, "a").stamp_gaps, cube::IngestStats::kRelearnAfterGaps);
+  EXPECT_EQ(sourceIn(first, "a").period_relearned, 1u);
+
+  for (int i = 0; i < 50; ++i, t += 0.2) {
+    stats.record(sample("a", t));
+    stats.record(sample("a", t + 0.005));
+  }
+  const auto second = stats.take(kT0 + 20 * kSecond);
+  EXPECT_EQ(sourceIn(second, "a").stamp_gaps, 0u) << "not half its clouds missing forever";
+  EXPECT_EQ(sourceIn(second, "a").stamp_estimated_missing, 0u);
+  EXPECT_FALSE(second.warrants_warning());
 }
 
 // Ping-rate jitter (a sonar's period follows depth) is not a gap.

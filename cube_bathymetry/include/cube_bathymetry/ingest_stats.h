@@ -30,6 +30,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cube
@@ -120,15 +121,19 @@ private:
   /// True when at least one message in the window carried a sequence number.
     bool has_sequence = false;
   /// Heuristic, from header stamps: intervals longer than gap_factor x the
-  /// median interval. It cannot tell a lost message from one the source never
-  /// produced (a sonar that paused, a ping-rate change).
+  /// upper quartile of the recent intervals. It cannot tell a lost message
+  /// from one the source never produced (a sonar that paused), and it learns
+  /// sustained loss of half the messages or more as the source's cadence.
     std::size_t stamp_gaps = 0;
   /// Messages the long intervals imply are missing: sum of
-  /// round(interval / median) - 1 over the gaps. Same caveat.
+  /// round(interval / period) - 1 over the gaps. Same caveat.
     std::size_t stamp_estimated_missing = 0;
+  /// Times the period was re-learned this window (IngestStats::kRelearnAfterGaps).
+    std::size_t period_relearned = 0;
   /// Header stamps that did not advance (duplicate or older stamp).
     std::size_t stamp_not_advancing = 0;
-  /// Median header-stamp interval (the expected period); 0 until known.
+  /// Mean of the recent header-stamp intervals that were not gaps: the
+  /// expected time per message; 0 until known.
     double period_s = 0.0;
   /// Longest header-stamp interval this window.
     double max_interval_s = 0.0;
@@ -189,8 +194,8 @@ private:
   {
 public:
   /// @param gap_factor        a stamp interval above gap_factor x median is a gap.
-  /// @param period_window     intervals kept per source for the median.
-  /// @param min_intervals     intervals needed before the median is trusted.
+  /// @param period_window     intervals kept per source for the period.
+  /// @param min_intervals     intervals needed before the period is trusted.
   /// @param stall_threshold_s a callback gap above this can count as a stall
   ///                          (see IngestReport::stalls).
     explicit IngestStats(
@@ -221,16 +226,30 @@ public:
   /// arrival period.
     static constexpr double kStallQueueWaitFraction = 0.5;
 
+  /// The period is re-learned when this many of the last 2 x kRelearnAfterGaps
+  /// intervals were gaps: then gaps are the source's cadence, not loss. A ping
+  /// rate that slows past gap_factor (a range or mode change) gives this many
+  /// gaps in a row; a multi-ping pattern (short, long, short, long) that starts
+  /// after the period was learned gives one every other interval. One outage,
+  /// or loss scattered over less than half the intervals, never reaches it.
+  /// Eight: the same evidence min_intervals asks for by default before a period
+  /// is trusted at all, and at most eight false gaps, once, per change.
+    static constexpr std::size_t kRelearnAfterGaps = 8;
+
 private:
     struct SourceState
     {
       bool have_stamp = false;
       double last_stamp_s = 0.0;
-      /// Recent positive stamp intervals, for the median period.
+      /// Recent positive stamp intervals that were not gaps: the period.
       std::deque < double > intervals;
+      /// The last 2 x kRelearnAfterGaps intervals once the period is known,
+      /// each with whether it was a gap.
+      std::deque < std::pair < double, bool >> recent;
       SourceReport window;
     };
-    double median(const std::deque < double > &values) const;
+    static double upperQuartile(const std::deque < double > &values);
+    static double mean(const std::deque < double > &values);
 
     double gap_factor_;
     std::size_t period_window_;
