@@ -556,3 +556,29 @@ Scope: round 1's fixes. `9bad0d4`: every report is a local before `sourceIn`; no
 - [x] (suggestion) The first window after activation starts at the first cloud (`clear()` leaves `window_start_ns_` 0), not at activation: a cloud arriving just before the first tick gives a window of milliseconds and inflated rate, backlog and `callback busy` (over 100 %). Seed the window on activation, e.g. `take(steadyNowNs())` after `clear()` (codex and gemini) — `cube_bathymetry/src/cube_bathymetry_node.hpp:867`, `cube_bathymetry/src/ingest_stats.cpp:152`
 - [x] (suggestion) The headline prints `missing by publisher seq 0` when no source carries sequence numbers (Cyclone), which reads as exact zero loss; print `n/a` there as the source part does (gemini) — `cube_bathymetry/src/ingest_stats.cpp:382`
 - [x] (suggestion) Stale "median" left after the switch to the upper quartile and the mean: `@param gap_factor ... x median`, the test file's header comment and the cost-measurement test's comments — `cube_bathymetry/include/cube_bathymetry/ingest_stats.h:207`, `cube_bathymetry/test/test_ingest_stats.cpp:23,865-888`
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-01 10:05 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `ea7ca35`
+**Addressed**: Local Review (Pre-Push) at `4c3c15e` (2026-12-01 09:58 -05:00)
+**Commits**: 1838a3f, cf27879, a24a199, 2810e33, d3b4821, 31ebc28, ea7ca35
+
+### Actions
+- [x] (must-fix) count against a period without outliers, at least one cloud per gap: `period()` = mean of the intervals at or under gap_factor x the upper quartile, used for the count and the printed period; `std::max(ratio, 2.0) - 1`; test `PauseBeforeThePeriodIsKnownDoesNotHideALaterHole` (4 clouds, 60 s pause, 2 lost 30 intervals later: gaps 1, estimate >= 2, period 0.1, WARN without sequence numbers) — `cube_bathymetry/src/ingest_stats.cpp`, `ingest_stats.h`, `README.md` (1838a3f)
+- [x] (suggestion) README states the sparse short/long limit: never re-learned under one long in three, or under one in two when the pattern starts after another cadence (simulated against the library after the fix: 3+1, 4+1, 8+1 WARN every window from the start; 2+1 every window after a uniform period; 1+1 and 2+1 from the start clean) — `README.md` (cf27879; also rewraps a line 1838a3f left long)
+- [x] (suggestion) "a quarter or more of the clouds lost at random is under-counted" in the README, the stamp_gaps comment and the kRelearnAfterGaps comment (re-simulated after the fix: 25 % est. 1129 of 1476, 30 % 926 of 1765, 40 % 569 of 2345, WARN 59 of 60 windows) — `README.md`, `ingest_stats.h` (a24a199)
+- [x] (suggestion) forward system-clock step after receipt: README sentence corrected, code comment, test `SystemClockStepForwardAfterReceiptReadsAsAWait` (10 Hz: wait 10.001 s, no stall; 1 Hz: one false stall, WARN); no behaviour change — `README.md`, `ingest_stats.cpp`, `test_ingest_stats.cpp` (2810e33)
+- [x] (suggestion) first window seeded at activation: `ingest_stats_.take(steadyNowNs())` after `clear()` in on_activate (the report is empty after clear() and discarded: no sources, no drops, no busy); ROS-free test `TakeAfterClearSeedsTheWindow` (test_node_lifecycle has no ingest-report hook) — `cube_bathymetry_node.hpp`, `test_ingest_stats.cpp` (d3b4821)
+- [x] (suggestion) headline prints `missing by publisher seq n/a` when no source in the window carries sequence numbers; asserted in `NoSequenceMeansNoSequenceClaim`, and `seq 1,` in `FormatNamesSourcesAndPhases` — `ingest_stats.cpp`, `test_ingest_stats.cpp` (31ebc28)
+- [x] (suggestion) stale "median" wording: `@param gap_factor`, the test file header, the cost measurement's comments — `ingest_stats.h`, `test_ingest_stats.cpp` (ea7ca35)
+
+### Verification (Rolling, this machine)
+- `make -j4 cube_bathymetry_node test_node_lifecycle test_ingest_stats` in `sensors_ws/build/cube_bathymetry`: built (only the existing Rolling `TRANSFORM_LISTENER_HEADER_DEPRECATION` warning)
+- `./test_ingest_stats`: `[  PASSED  ] 39 tests.` (36 before, plus 3 new)
+- `ROS_DOMAIN_ID=87 ./test_node_lifecycle`: `[  PASSED  ] 68 tests.`
+- scratch `test_grid_window.cpp` with `(*helper_)` (restored from a scratchpad copy, not committed), `make -j4 test_grid_window`, `ROS_DOMAIN_ID=87 ./test_grid_window`: `[  PASSED  ] 23 tests.`
+- `ament_uncrustify` and `ament_cpplint` on ingest_stats.cpp, ingest_stats.h, test_ingest_stats.cpp, cube_bathymetry_node.hpp: no problems found
+- Not run: any Jazzy build (not possible here). Nothing pushed.
