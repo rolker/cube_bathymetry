@@ -109,7 +109,10 @@ private:
   /// Exact: messages the publisher numbered and this subscription never took
   /// (lost on the wire, OR overwritten in the subscription's keep-last queue,
   /// OR taken by nobody because the queue was full). Only counted while the
-  /// middleware provides publication sequence numbers (Fast DDS does).
+  /// middleware provides publication sequence numbers (Fast DDS does). The
+  /// numbering is per publisher; when one publisher carries several sources
+  /// (a bag replay), a gap is counted under the source of the message that
+  /// revealed it, since the missing messages' frame_id is unknown.
     std::size_t sequence_missing = 0;
   /// Messages whose sequence number was not above the last one from the same
   /// publisher (reordered or duplicated).
@@ -225,8 +228,6 @@ private:
       double last_stamp_s = 0.0;
       /// Recent positive stamp intervals, for the median period.
       std::deque < double > intervals;
-      /// Last sequence number per publisher.
-      std::map < std::string, std::uint64_t > last_sequence;
       SourceReport window;
     };
     double median(const std::deque < double > &values) const;
@@ -237,6 +238,9 @@ private:
     double stall_threshold_s_;
 
     std::map < std::string, SourceState > sources_;
+    /// Last sequence number per publisher, across sources: a publisher numbers
+    /// every message it sends, whatever its frame_id.
+    std::map < std::string, std::uint64_t > last_sequence_;
     std::int64_t window_start_ns_ = 0;
     std::int64_t last_callback_ns_ = 0;
     std::size_t received_ = 0;

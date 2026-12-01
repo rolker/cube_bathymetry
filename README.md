@@ -151,7 +151,9 @@ back with the first cloud.
 - **missing by publisher seq**: exact. The clouds a publisher numbered that this subscription
   never took, lost on the wire or overwritten in the queue. It needs an rmw that fills
   `publication_sequence_number` (Fast DDS does; otherwise `n/a`), and it cannot see clouds
-  published before the first one taken.
+  published before the first one taken. A publisher numbers every cloud it sends, whatever its
+  `frame_id`, so when one publisher carries several sources (a bag replay publishes every boat
+  through one publisher) a gap is counted under the source of the cloud that revealed it.
 - **dropped by the node**: exact. Whole clouds the node took (so they count as received, not
   missing) and then dropped: older than the transform history (the guard above), no
   transform `earth <- frame` at all, or unreadable (a missing field). Per source, by reason,

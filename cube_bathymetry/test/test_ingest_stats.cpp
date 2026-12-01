@@ -124,6 +124,26 @@ TEST(IngestStats, SequenceIsTrackedPerPublisher)
   EXPECT_EQ(s2.sequence_out_of_order, 0u);
 }
 
+// One publisher carrying several frame_ids (a bag replay has one publisher per
+// topic for every boat; a dual-head sonar driver) numbers its messages across all
+// of them: alternating sources are not gaps. A real gap is counted once, under the
+// source of the message that revealed it (the missing ones carry no frame_id here).
+TEST(IngestStats, SequenceIsPerPublisherAcrossSources)
+{
+  cube::IngestStats stats;
+  for (std::uint64_t i = 1; i <= 20; ++i) {
+    stats.record(sample((i % 2) ? "port" : "starboard", 0.05 * static_cast<double>(i), i, "bag"));
+  }
+  // 21 and 22 lost; 23 is a port cloud.
+  stats.record(sample("port", 1.15, 23, "bag"));
+  const auto report = stats.take(kT0 + 2 * kSecond);
+  EXPECT_EQ(sourceIn(report, "port").sequence_missing, 2u);
+  EXPECT_EQ(sourceIn(report, "starboard").sequence_missing, 0u);
+  EXPECT_EQ(report.sequence_missing(), 2u);
+  EXPECT_EQ(sourceIn(report, "port").sequence_out_of_order, 0u);
+  EXPECT_EQ(sourceIn(report, "starboard").sequence_out_of_order, 0u);
+}
+
 // Without sequence numbers (the rmw sentinel, or zero) nothing is claimed.
 TEST(IngestStats, NoSequenceMeansNoSequenceClaim)
 {
@@ -497,8 +517,8 @@ TEST(IngestStats, FormatNamesSourcesAndPhases)
 {
   cube::IngestStats stats;
   for (std::uint64_t i = 1; i <= 10; ++i) {
-    stats.record(sample("bluefin/mbes", 0.1 * static_cast<double>(i), i));
-    stats.record(sample("redfish/mbes", 0.1 * static_cast<double>(i), i == 5 ? 6 : i));
+    stats.record(sample("bluefin/mbes", 0.1 * static_cast<double>(i), i, "bluefin"));
+    stats.record(sample("redfish/mbes", 0.1 * static_cast<double>(i), i == 5 ? 6 : i, "redfish"));
   }
   std::map<std::string, cube::DurationSummary> phases;
   phases["grid_snapshot"].add(0.040);
@@ -519,8 +539,8 @@ TEST(IngestStats, DroppedCloudsAreCountedPerSourceAndReason)
 {
   cube::IngestStats stats;
   for (std::uint64_t i = 1; i <= 10; ++i) {
-    stats.record(sample("a", 0.1 * static_cast<double>(i), i));
-    stats.record(sample("b", 0.1 * static_cast<double>(i), i));
+    stats.record(sample("a", 0.1 * static_cast<double>(i), i, "pa"));
+    stats.record(sample("b", 0.1 * static_cast<double>(i), i, "pb"));
   }
   stats.recordDropped("a", cube::IngestDropReason::kOlderThanTfHistory);
   stats.recordDropped("a", cube::IngestDropReason::kOlderThanTfHistory);
@@ -548,7 +568,7 @@ TEST(IngestStats, DroppedCloudsAreCountedPerSourceAndReason)
     std::string::npos) << line;
 
   // The next window starts clean; a source with no drop prints none.
-  stats.record(sample("a", 1.1, 11));
+  stats.record(sample("a", 1.1, 11, "pa"));
   const auto next = stats.take(kT0 + 4 * kSecond);
   EXPECT_EQ(next.dropped(), 0u);
   EXPECT_FALSE(next.warrants_warning());

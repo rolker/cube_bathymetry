@@ -175,12 +175,13 @@ void IngestStats::record(const IngestSample & sample)
   ++w.received;
   w.age.add(sample.now_s - sample.stamp_s);
 
-  // Exact gap detection from the publisher's own numbering, per publisher.
+  // Exact gap detection from the publisher's own numbering, per publisher and
+  // across sources (one publisher may carry several frame_ids).
   if (sample.sequence != IngestSample::kNoSequence && sample.sequence != 0) {
     w.has_sequence = true;
-    auto it = state.last_sequence.find(sample.publisher);
-    if (it == state.last_sequence.end()) {
-      state.last_sequence.emplace(sample.publisher, sample.sequence);
+    auto it = last_sequence_.find(sample.publisher);
+    if (it == last_sequence_.end()) {
+      last_sequence_.emplace(sample.publisher, sample.sequence);
     } else if (sample.sequence > it->second) {
       w.sequence_missing += static_cast<std::size_t>(sample.sequence - it->second - 1);
       it->second = sample.sequence;
@@ -281,6 +282,7 @@ IngestReport IngestStats::take(std::int64_t now_ns)
 void IngestStats::clear()
 {
   sources_.clear();
+  last_sequence_.clear();
   window_start_ns_ = 0;
   last_callback_ns_ = 0;
   received_ = 0;
