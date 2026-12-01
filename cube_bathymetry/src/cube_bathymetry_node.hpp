@@ -3237,7 +3237,13 @@ private:
   ///  - queue wait: middleware receipt to callback entry, the backlog in time;
   ///    "~N of depth D queued" is that times the arrival rate.
   ///  - the longest gap between callbacks: a stalled executor, or no traffic.
-  /// WARN when anything was missing or the executor stalled, else INFO.
+  ///  - "dropped by the node": EXACT count of whole clouds taken and then
+  ///    dropped by pingCallback (no transform, older than the tf history,
+  ///    unreadable), per source. Per-point drops inside a cloud are not counted
+  ///    (their own throttled WARN covers them), nor clouds taken while inactive
+  ///    (not recorded at all).
+  /// WARN when anything was missing or dropped or the executor stalled, else
+  /// INFO (IngestReport::warrants_warning).
   void logIngestReport()
   {
     const cube::IngestReport report = ingest_stats_.take(systemNowNs());
@@ -3248,9 +3254,7 @@ private:
     }
     const std::string line =
       cube::formatIngestReport(report, soundings_queue_depth_, phases, counters);
-    if (report.sequence_missing() > 0 || report.stamp_estimated_missing() > 0 ||
-      report.stalls > 0)
-    {
+    if (report.warrants_warning()) {
       RCLCPP_WARN(get_logger(), "%s", line.c_str());
     } else {
       RCLCPP_INFO(get_logger(), "%s", line.c_str());
@@ -3275,6 +3279,7 @@ private:
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
         "No transform earth <- " << msg->header.frame_id <<
         " (at ping time or latest); dropping ping -- grid will not update");
+      ingest_stats_.recordDropped(msg->header.frame_id, cube::IngestDropReason::kNoTransform);
       return;
     }
     if (found == PingTransform::kOlderThanHistory) {
@@ -3296,6 +3301,8 @@ private:
         " dropped so far). Causes: the node falling behind the soundings stream; the "
         "sonar host's clock running behind the pose host's (check time sync if every "
         "cloud is dropped); or a cloud that predates the first pose received (start-up).");
+      ingest_stats_.recordDropped(
+        msg->header.frame_id, cube::IngestDropReason::kOlderThanTfHistory);
       return;
     }
 
@@ -3414,6 +3421,7 @@ private:
       // Missing field in the cloud, etc. -- don't let it kill the callback.
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
         "Could not read soundings cloud: " << e.what());
+      ingest_stats_.recordDropped(msg->header.frame_id, cube::IngestDropReason::kUnreadable);
       return;
     }
 

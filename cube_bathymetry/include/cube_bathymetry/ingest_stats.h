@@ -88,6 +88,18 @@ private:
     std::map < std::string, std::size_t > counters_;
   };
 
+/// Why the node dropped a whole cloud it had taken (and counted as received).
+  enum class IngestDropReason
+  {
+  /// No transform earth <- frame at all.
+    kNoTransform,
+  /// Stamped before the oldest sample of a transform in its chain (the
+  /// stale-cloud guard): there is no pose for it.
+    kOlderThanTfHistory,
+  /// The cloud could not be read (a missing field, say).
+    kUnreadable,
+  };
+
 /// What one source did over one reporting window.
   struct SourceReport
   {
@@ -118,6 +130,16 @@ private:
     double max_interval_s = 0.0;
   /// Message age at callback entry: node now - header stamp.
     DurationSummary age;
+  /// Whole clouds taken (counted in `received`) and then dropped by the node,
+  /// per IngestDropReason. Exact. Not counted: per-point drops (non-finite
+  /// soundings) inside a cloud that is otherwise ingested.
+    std::size_t dropped_no_transform = 0;
+    std::size_t dropped_older_than_tf = 0;
+    std::size_t dropped_unreadable = 0;
+    std::size_t dropped() const
+    {
+      return dropped_no_transform + dropped_older_than_tf + dropped_unreadable;
+    }
   };
 
 /// Everything over one reporting window.
@@ -141,6 +163,12 @@ private:
     std::vector < SourceReport > sources;
     std::size_t sequence_missing() const;
     std::size_t stamp_estimated_missing() const;
+  /// Whole clouds the node took and then dropped, over all sources.
+    std::size_t dropped() const;
+  /// True when the periodic line should be a WARN: soundings were lost
+  /// (missing by sequence, dropped by the node, or estimated missing from
+  /// stamp gaps) or the executor stalled.
+    bool warrants_warning() const;
   };
 
 /// Drop/lag accounting for the soundings subscription (best effort, so a lost
@@ -159,6 +187,8 @@ public:
       std::size_t min_intervals = 8, double stall_threshold_s = 0.5);
 
     void record(const IngestSample & sample);
+  /// A cloud from @p source, already passed to record(), was dropped whole.
+    void recordDropped(const std::string & source, IngestDropReason reason);
   /// Seconds spent in one callback.
     void recordCallbackDuration(double seconds);
   /// Return the window that ended at @p now_ns (system clock) and start a new

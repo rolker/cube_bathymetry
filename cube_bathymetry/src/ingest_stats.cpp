@@ -88,6 +88,20 @@ std::size_t IngestReport::stamp_estimated_missing() const
   return n;
 }
 
+std::size_t IngestReport::dropped() const
+{
+  std::size_t n = 0;
+  for (const auto & s : sources) {
+    n += s.dropped();
+  }
+  return n;
+}
+
+bool IngestReport::warrants_warning() const
+{
+  return sequence_missing() > 0 || dropped() > 0 || stamp_estimated_missing() > 0 || stalls > 0;
+}
+
 IngestStats::IngestStats(
   double gap_factor, std::size_t period_window, std::size_t min_intervals,
   double stall_threshold_s)
@@ -191,6 +205,23 @@ void IngestStats::record(const IngestSample & sample)
   }
 }
 
+void IngestStats::recordDropped(const std::string & source, IngestDropReason reason)
+{
+  SourceReport & w = sources_[source].window;
+  w.source = source;
+  switch (reason) {
+    case IngestDropReason::kNoTransform:
+      ++w.dropped_no_transform;
+      break;
+    case IngestDropReason::kOlderThanTfHistory:
+      ++w.dropped_older_than_tf;
+      break;
+    case IngestDropReason::kUnreadable:
+      ++w.dropped_unreadable;
+      break;
+  }
+}
+
 void IngestStats::recordCallbackDuration(double seconds)
 {
   callback_busy_.add(seconds);
@@ -270,7 +301,8 @@ std::string formatIngestReport(
     static_cast<double>(report.received) / report.window_s : 0.0;
   out << "Soundings ingest over " << fixed(report.window_s, 1) << " s: " <<
     report.received << " msgs (" << fixed(rate, 1) << "/s); missing by publisher seq " <<
-    report.sequence_missing() << ", est. missing by stamp gaps " <<
+    report.sequence_missing() << ", dropped by the node " << report.dropped() <<
+    ", est. missing by stamp gaps " <<
     report.stamp_estimated_missing() << "; queue wait max " << ms(report.queue_wait.max_s) <<
     " ms mean " << ms(report.queue_wait.mean()) << " ms (~" <<
     fixed(report.estimated_max_backlog, 0) << " of depth " << queue_depth <<
@@ -293,6 +325,11 @@ std::string formatIngestReport(
       ", longest " << fixed(s.max_interval_s, 3) << " s)";
     if (s.stamp_not_advancing > 0) {
       out << ", " << s.stamp_not_advancing << " stamps not advancing";
+    }
+    if (s.dropped() > 0) {
+      out << ", dropped " << s.dropped() << " (older than tf history " <<
+        s.dropped_older_than_tf << ", no tf " << s.dropped_no_transform << ", unreadable " <<
+        s.dropped_unreadable << ")";
     }
     out << ", age mean " << ms(s.age.mean()) << " max " << ms(s.age.max_s) << " ms";
   }

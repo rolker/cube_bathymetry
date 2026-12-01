@@ -142,13 +142,19 @@ sample. A chain of static transforms never extrapolates, so it is never dropped;
 sensor mount under a dynamic vessel pose is decided by the vessel pose.
 
 Every `ingest_report_interval` the node logs one `Soundings ingest over ...` line (WARN when
-anything was missing or the executor stalled, INFO otherwise; nothing when no cloud arrived
-and nothing was published):
+anything was missing or dropped or the executor stalled, INFO otherwise; nothing when no cloud
+arrived and nothing was published):
 
 - **missing by publisher seq**: exact. The clouds a publisher numbered that this subscription
   never took, lost on the wire or overwritten in the queue. It needs an rmw that fills
   `publication_sequence_number` (Fast DDS does; otherwise `n/a`), and it cannot see clouds
   published before the first one taken.
+- **dropped by the node**: exact. Whole clouds the node took (so they count as received, not
+  missing) and then dropped: older than the transform history (the guard above), no
+  transform `earth <- frame` at all, or unreadable (a missing field). Per source, by reason,
+  and the line is a WARN. Not counted: soundings dropped one by one inside a cloud that is
+  otherwise ingested (non-finite position or uncertainty; their own throttled WARN gives the
+  count), and clouds that arrive while the node is not `active` (not recorded at all).
 - **est. missing by stamp gaps**: a heuristic. Header-stamp intervals longer than 1.8 times
   the source's median period, and the clouds they imply. A sonar that paused looks the same.
 - **queue wait**: from middleware receipt to the callback, which is the backlog in time;
@@ -156,7 +162,8 @@ and nothing was published):
 - **callback busy**, and the **longest gap between callbacks** with the count over 0.5 s (a
   stalled executor, or simply no traffic: read it with the message count).
 - per source (`frame_id`): count, sequence and stamp gaps, the median period, the longest
-  interval, and the age (`now - header.stamp`, node clock).
+  interval, the clouds dropped by reason (when any), and the age (`now - header.stamp`, node
+  clock).
 - after `||`, the publish side: each phase that ran on the executor (`publish`, `ca_grid`,
   `tiles`, `evict`, and the `save`, `catalog`, `refresh_drain` and `disk_serve` timers) with
   its count, mean and maximum.

@@ -357,6 +357,52 @@ TEST(IngestStats, FormatNamesSourcesAndPhases)
   EXPECT_NE(line.find("grid_jobs_coalesced 2"), std::string::npos) << line;
 }
 
+// Whole clouds the node took and then dropped are counted per source and reason,
+// printed, turn the line to WARN, and close with the window.
+TEST(IngestStats, DroppedCloudsAreCountedPerSourceAndReason)
+{
+  cube::IngestStats stats;
+  for (std::uint64_t i = 1; i <= 10; ++i) {
+    stats.record(sample("a", 0.1 * static_cast<double>(i), i));
+    stats.record(sample("b", 0.1 * static_cast<double>(i), i));
+  }
+  stats.recordDropped("a", cube::IngestDropReason::kOlderThanTfHistory);
+  stats.recordDropped("a", cube::IngestDropReason::kOlderThanTfHistory);
+  stats.recordDropped("a", cube::IngestDropReason::kNoTransform);
+  stats.recordDropped("b", cube::IngestDropReason::kUnreadable);
+  const auto report = stats.take(kT0 + 2 * kSecond);
+  const auto & a = sourceIn(report, "a");
+  const auto & b = sourceIn(report, "b");
+  EXPECT_EQ(a.received, 10u) << "a dropped cloud was still received";
+  EXPECT_EQ(a.dropped_older_than_tf, 2u);
+  EXPECT_EQ(a.dropped_no_transform, 1u);
+  EXPECT_EQ(a.dropped_unreadable, 0u);
+  EXPECT_EQ(a.dropped(), 3u);
+  EXPECT_EQ(b.dropped_unreadable, 1u);
+  EXPECT_EQ(b.dropped(), 1u);
+  EXPECT_EQ(report.dropped(), 4u);
+  EXPECT_EQ(report.sequence_missing(), 0u) << "a dropped cloud is not missing";
+  EXPECT_TRUE(report.warrants_warning());
+  const std::string line = cube::formatIngestReport(report, 100, {}, {});
+  EXPECT_NE(line.find("dropped by the node 4"), std::string::npos) << line;
+  EXPECT_NE(line.find("a: 10 msgs"), std::string::npos) << line;
+  EXPECT_NE(line.find("dropped 3 (older than tf history 2, no tf 1, unreadable 0)"),
+    std::string::npos) << line;
+  EXPECT_NE(line.find("dropped 1 (older than tf history 0, no tf 0, unreadable 1)"),
+    std::string::npos) << line;
+
+  // The next window starts clean; a source with no drop prints none.
+  stats.record(sample("a", 1.1, 11));
+  const auto next = stats.take(kT0 + 4 * kSecond);
+  EXPECT_EQ(next.dropped(), 0u);
+  EXPECT_FALSE(next.warrants_warning());
+  EXPECT_EQ(cube::formatIngestReport(next, 100, {}, {}).find("dropped 1 ("), std::string::npos);
+
+  stats.recordDropped("a", cube::IngestDropReason::kNoTransform);
+  stats.clear();
+  EXPECT_EQ(stats.take(kT0 + 6 * kSecond).dropped(), 0u) << "clear() forgets drops";
+}
+
 // PhaseTimings is fed by the ingest thread and the publish worker at once.
 TEST(PhaseTimings, TwoThreadsCanFeedIt)
 {
