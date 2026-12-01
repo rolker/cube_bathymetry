@@ -49,6 +49,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
@@ -938,6 +939,34 @@ TEST_F(PublishThread, DefaultsToTheWorkerAndIsReadOnly)
   EXPECT_TRUE(node_->get_parameter("publish_thread").as_bool());
   EXPECT_TRUE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
   EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("publish_thread", false)).successful);
+}
+
+// The split itself. Inline (publish_thread false) the job hook sees every
+// dispatch as it is made, so each cycle shows as its `grid` part (no ~/tiles
+// tiles) and then its ~/tiles part (no `grid`). A cycle dispatched as one job
+// after the coverage push would show as a single job carrying both.
+TEST_F(PublishThread, EachCycleDispatchesItsGridThenItsTiles)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("publish_thread", false),
+      rclcpp::Parameter("grid_publish_interval", 0.5)});
+  ASSERT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
+  std::vector<std::pair<bool, std::size_t>> jobs;
+  CubeBathymetryTestAccess::setPublishJobHook(*node_,
+    [&jobs](bool has_grid, std::size_t tiles) {jobs.emplace_back(has_grid, tiles);});
+  double stamp = 50.0;
+  for (int i = 0; i < 3; ++i) {
+    ping("sensor_b", kLonB, stamp);
+    stamp += 0.6;
+  }
+  CubeBathymetryTestAccess::setPublishJobHook(*node_, nullptr);
+  ASSERT_EQ(jobs.size(), 6u) << "each cycle should dispatch two parts";
+  for (std::size_t i = 0; i < jobs.size(); i += 2) {
+    EXPECT_TRUE(jobs[i].first) << "cycle " << i / 2 << ": the first part carries the grid";
+    EXPECT_EQ(jobs[i].second, 0u) << "cycle " << i / 2 << ": the grid part carries no tiles";
+    EXPECT_FALSE(jobs[i + 1].first) << "cycle " << i / 2 << ": the tiles part carries no grid";
+    EXPECT_GT(jobs[i + 1].second, 0u) << "cycle " << i / 2 << ": the tiles part is empty";
+  }
 }
 
 // The worker's merge on the real job type: a newer part's `grid` replaces the
