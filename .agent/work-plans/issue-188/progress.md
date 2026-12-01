@@ -945,3 +945,13 @@ Part 3. The small fix pass the owner chose at the previous checkpoint ("Small fi
 **Decision**: merge
 
 Part 3, pull request #192. CI's Jazzy job passed on the pushed head (56 of 56 test programs, including test_publish_worker and test_grid_window): the first Jazzy compile of this part. No PR-mode review round was run; the last fix pass had no review, and the owner was told so. Asked: "Merge it?" Owner's answer: "Merge now (Recommended)".
+
+## Merge (report-only)
+**Status**: complete
+**When**: 2026-12-01 15:33 -05:00
+**By**: merge_pr.sh (Claude Code Agent)
+
+**PR**: #192 at `fcbda26`
+**Mode**: enforce
+**Scope**: package
+**Conditions**: latest Integrated Review entry is at `4a7e336`, not the PR head `fcbda26` (stale review: touches `README.md`, which is not a merge-time document file)
