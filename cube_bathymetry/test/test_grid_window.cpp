@@ -981,7 +981,8 @@ private:
 };
 
 // Opens a latch from another thread after a delay, while the test thread is
-// blocked in a transition; joined on scope exit.
+// blocked in a transition; joined on scope exit. Take the time the transition
+// took inside the scope: after it, the join has waited out the delay anyway.
 class OpenLater
 {
 public:
@@ -1063,12 +1064,14 @@ TEST_F(PublishInFlight, DeactivateSendsTheWaitingJobBeforeItReturns)
     [&tiles_received](grid_map_msgs::msg::GridMap::ConstSharedPtr) {++tiles_received;});
   spin(std::chrono::milliseconds(200));   // let the tiles subscription match
   CubeBathymetryTestAccess::takeCounters(*node_);
+  double waited_s = 0.0;
   const auto start = std::chrono::steady_clock::now();
   {
     OpenLater opener(latch_, kHold);
     EXPECT_EQ(node_->deactivate().id(), State::PRIMARY_STATE_INACTIVE);
+    waited_s = elapsedS(start);
   }
-  EXPECT_GE(elapsedS(start), 0.25) << "deactivate did not wait for the running job";
+  EXPECT_GE(waited_s, 0.25) << "deactivate did not wait for the running job";
   EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
   const auto jobs = latch_.jobs();
   ASSERT_EQ(jobs.size(), 2u) << "the waiting job was not run before deactivate returned";
@@ -1087,12 +1090,14 @@ TEST_F(PublishInFlight, DeactivateSendsTheWaitingJobBeforeItReturns)
 TEST_F(PublishInFlight, ShutdownFromActiveJoinsTheRunningJobAndDropsTheWaitingOne)
 {
   startWithJobsInFlight();
+  double waited_s = 0.0;
   const auto start = std::chrono::steady_clock::now();
   {
     OpenLater opener(latch_, kHold);
     EXPECT_EQ(node_->shutdown().id(), State::PRIMARY_STATE_FINALIZED);
+    waited_s = elapsedS(start);
   }
-  EXPECT_GE(elapsedS(start), 0.25) << "shutdown did not wait for the running job";
+  EXPECT_GE(waited_s, 0.25) << "shutdown did not wait for the running job";
   EXPECT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
   EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran";
   expectNothingAfter(1, 1);
@@ -1113,12 +1118,14 @@ TEST_F(PublishInFlight, CleanupJoinsTheRunningJobAndDropsTheWaitingOne)
   ASSERT_TRUE(latch_.waitForJobs(before + 1));
   CubeBathymetryTestAccess::publishBounded(*node_);
   ASSERT_FALSE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+  double waited_s = 0.0;
   const auto start = std::chrono::steady_clock::now();
   {
     OpenLater opener(latch_, kHold);
     EXPECT_EQ(node_->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
+    waited_s = elapsedS(start);
   }
-  EXPECT_GE(elapsedS(start), 0.25) << "cleanup did not wait for the running job";
+  EXPECT_GE(waited_s, 0.25) << "cleanup did not wait for the running job";
   EXPECT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
   EXPECT_EQ(latch_.jobs().size(), before + 1) << "the waiting job ran";
 }
@@ -1129,12 +1136,14 @@ TEST_F(PublishInFlight, ResetJoinsTheRunningJobAndDropsTheWaitingOne)
 {
   startWithJobsInFlight();
   CubeBathymetryTestAccess::takeCounters(*node_);
+  double waited_s = 0.0;
   const auto start = std::chrono::steady_clock::now();
   {
     OpenLater opener(latch_, kHold);
-    ASSERT_TRUE(CubeBathymetryTestAccess::reset(*node_));
+    EXPECT_TRUE(CubeBathymetryTestAccess::reset(*node_));
+    waited_s = elapsedS(start);
   }
-  EXPECT_GE(elapsedS(start), 0.25) << "the reset did not wait for the running job";
+  EXPECT_GE(waited_s, 0.25) << "the reset did not wait for the running job";
   EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
   EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran";
   EXPECT_EQ(CubeBathymetryTestAccess::takeCounters(*node_)["grid_jobs_dropped"], 1u);
@@ -1147,12 +1156,14 @@ TEST_F(PublishInFlight, DestructionJoinsTheRunningJobAndDropsTheWaitingOne)
 {
   startWithJobsInFlight();
   exe_.remove_node(node_->get_node_base_interface());
+  double waited_s = 0.0;
   const auto start = std::chrono::steady_clock::now();
   {
     OpenLater opener(latch_, kHold);
     node_.reset();
+    waited_s = elapsedS(start);
   }
-  EXPECT_GE(elapsedS(start), 0.25) << "destruction did not wait for the running job";
+  EXPECT_GE(waited_s, 0.25) << "destruction did not wait for the running job";
   EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran";
   expectNothingAfter(1, 1);
 }
@@ -1200,14 +1211,16 @@ TEST_F(PublishInFlight, StopBySignalEndsTheWorkerBeforeSpinUntilStoppedReturns)
       returned = true;
     });
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  double waited_s = 0.0;
   const auto start = std::chrono::steady_clock::now();
   {
     OpenLater opener(latch_, kHold);
     context->shutdown("test: as SIGINT does");
     spinner.join();
+    waited_s = elapsedS(start);
   }
   EXPECT_TRUE(returned.load());
-  EXPECT_GE(elapsedS(start), 0.25) << "spinUntilStopped did not wait for the running job";
+  EXPECT_GE(waited_s, 0.25) << "spinUntilStopped did not wait for the running job";
   EXPECT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node));
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran after spinUntilStopped returned";
