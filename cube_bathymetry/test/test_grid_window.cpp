@@ -35,6 +35,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -132,6 +133,20 @@ struct CubeBathymetryTestAccess
     bool ok = false;
     n.resetSession(ok);
     return ok;
+  }
+  static std::map<std::string, std::size_t> takeCounters(CubeBathymetry & n)
+  {
+    return n.phase_timings_.takeCounters();
+  }
+  // Called at the start of every grid publish job, on the thread that runs it.
+  static void setPublishJobHook(CubeBathymetry & n, std::function<void(bool, std::size_t)> hook)
+  {
+    n.publish_job_test_hook_ = std::move(hook);
+  }
+  // A publish cycle outside pingCallback, whatever the lifecycle state.
+  static void publishBounded(CubeBathymetry & n)
+  {
+    n.publishBounded();
   }
 };
 
@@ -903,13 +918,211 @@ TEST_F(PublishThread, DefaultsToTheWorkerAndIsReadOnly)
 TEST_F(PublishThread, ResetLeavesTheWorkerIdle)
 {
   publishFrames();
-  startNode({rclcpp::Parameter("grid_publish_interval", 0.5)});
+  startNode({rclcpp::Parameter("publish_thread", true),
+      rclcpp::Parameter("grid_publish_interval", 0.5)});
+  ASSERT_TRUE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
   ping("sensor_b", kLonB, 70.0);
   ASSERT_TRUE(CubeBathymetryTestAccess::reset(*node_));
   EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
   const auto count = grids_.size();
   spin(std::chrono::milliseconds(300));
   EXPECT_EQ(grids_.size(), count) << "a grid arrived after the reset returned";
+}
+
+namespace
+{
+
+// Holds every grid publish job at its start until opened, and records the jobs
+// that started: whether each carried a `grid`, and how many ~/tiles tiles.
+class JobLatch
+{
+public:
+  struct Job
+  {
+    bool has_grid;
+    std::size_t tiles;
+  };
+
+  void enter(bool has_grid, std::size_t tiles)
+  {
+    std::unique_lock<std::mutex> l(m_);
+    jobs_.push_back({has_grid, tiles});
+    cv_.notify_all();
+    cv_.wait(l, [this]() {return open_;});
+  }
+  void open()
+  {
+    std::lock_guard<std::mutex> l(m_);
+    open_ = true;
+    cv_.notify_all();
+  }
+  void close()
+  {
+    std::lock_guard<std::mutex> l(m_);
+    open_ = false;
+  }
+  bool waitForJobs(std::size_t n, std::chrono::milliseconds limit = std::chrono::seconds(5))
+  {
+    std::unique_lock<std::mutex> l(m_);
+    return cv_.wait_for(l, limit, [this, n]() {return jobs_.size() >= n;});
+  }
+  std::vector<Job> jobs()
+  {
+    std::lock_guard<std::mutex> l(m_);
+    return jobs_;
+  }
+
+private:
+  std::mutex m_;
+  std::condition_variable cv_;
+  bool open_ = false;
+  std::vector<Job> jobs_;
+};
+
+// Opens a latch from another thread after a delay, while the test thread is
+// blocked in a transition; joined on scope exit.
+class OpenLater
+{
+public:
+  OpenLater(JobLatch & latch, std::chrono::milliseconds delay)
+  : thread_([&latch, delay]() {
+        std::this_thread::sleep_for(delay);
+        latch.open();
+      }) {}
+  ~OpenLater() {thread_.join();}
+
+private:
+  std::thread thread_;
+};
+
+constexpr auto kHold = std::chrono::milliseconds(300);
+
+double elapsedS(std::chrono::steady_clock::time_point t0)
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+}  // namespace
+
+// The lifecycle exits with a grid job in flight: one job RUNNING (held at its
+// start by a latch that another thread opens after kHold) and a second WAITING,
+// with publish_thread set explicitly. Each exit must wait for the running job
+// and leave nothing to run or publish after it returns.
+class PublishInFlight : public PublishThread
+{
+public:
+  void TearDown() override
+  {
+    latch_.open();   // never leave the worker held
+    PublishThread::TearDown();
+  }
+
+  // Start the node with the worker and the latch, then put job 1 running and
+  // job 2 waiting.
+  void startWithJobsInFlight()
+  {
+    publishFrames();
+    startNode({rclcpp::Parameter("publish_thread", true),
+        rclcpp::Parameter("grid_publish_interval", 0.5)});
+    ASSERT_TRUE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
+    CubeBathymetryTestAccess::setPublishJobHook(*node_,
+      [this](bool has_grid, std::size_t tiles) {latch_.enter(has_grid, tiles);});
+    deliver("sensor_b", kLonB, 50.0);
+    ASSERT_TRUE(latch_.waitForJobs(1)) << "job 1 never started";
+    deliver("sensor_b", kLonB, 50.6);
+    ASSERT_FALSE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+    ASSERT_EQ(latch_.jobs().size(), 1u) << "job 2 must be waiting, not running";
+    ASSERT_TRUE(latch_.jobs()[0].has_grid);
+  }
+
+  // After an exit has returned: no job starts later, and no further grid arrives.
+  void expectNothingAfter(std::size_t jobs, std::size_t grids)
+  {
+    spin(std::chrono::milliseconds(500));
+    EXPECT_EQ(latch_.jobs().size(), jobs) << "a job ran after the transition returned";
+    EXPECT_LE(grids_.size(), grids);
+    const auto settled = grids_.size();
+    spin(std::chrono::milliseconds(300));
+    EXPECT_EQ(grids_.size(), settled) << "a grid arrived after the transition returned";
+  }
+
+  JobLatch latch_;
+};
+
+// Shutdown from ACTIVE goes through on_shutdown only (no on_deactivate): the
+// worker is stopped before the publishers are released. It waits for the
+// running job and drops the waiting one.
+TEST_F(PublishInFlight, ShutdownFromActiveJoinsTheRunningJobAndDropsTheWaitingOne)
+{
+  startWithJobsInFlight();
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    EXPECT_EQ(node_->shutdown().id(), State::PRIMARY_STATE_FINALIZED);
+  }
+  EXPECT_GE(elapsedS(start), 0.25) << "shutdown did not wait for the running job";
+  EXPECT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
+  EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran";
+  expectNothingAfter(1, 1);
+}
+
+// Cleanup (from INACTIVE) with jobs in flight. The node never submits while
+// INACTIVE (pingCallback is gated on ACTIVE and deactivate drains the worker),
+// so the jobs are injected: the test checks that releaseConfiguredEntities
+// joins the worker before it releases the publishers the jobs hold.
+TEST_F(PublishInFlight, CleanupJoinsTheRunningJobAndDropsTheWaitingOne)
+{
+  startWithJobsInFlight();
+  latch_.open();
+  ASSERT_EQ(node_->deactivate().id(), State::PRIMARY_STATE_INACTIVE);
+  const auto before = latch_.jobs().size();
+  latch_.close();
+  CubeBathymetryTestAccess::publishBounded(*node_);
+  ASSERT_TRUE(latch_.waitForJobs(before + 1));
+  CubeBathymetryTestAccess::publishBounded(*node_);
+  ASSERT_FALSE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    EXPECT_EQ(node_->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
+  }
+  EXPECT_GE(elapsedS(start), 0.25) << "cleanup did not wait for the running job";
+  EXPECT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
+  EXPECT_EQ(latch_.jobs().size(), before + 1) << "the waiting job ran";
+}
+
+// ~/reset waits for the running job and drops the waiting one, which was built
+// from the old sheet: nothing of the old session is published after it.
+TEST_F(PublishInFlight, ResetJoinsTheRunningJobAndDropsTheWaitingOne)
+{
+  startWithJobsInFlight();
+  CubeBathymetryTestAccess::takeCounters(*node_);
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    ASSERT_TRUE(CubeBathymetryTestAccess::reset(*node_));
+  }
+  EXPECT_GE(elapsedS(start), 0.25) << "the reset did not wait for the running job";
+  EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+  EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran";
+  EXPECT_EQ(CubeBathymetryTestAccess::takeCounters(*node_)["grid_jobs_dropped"], 1u);
+  expectNothingAfter(1, 1);
+}
+
+// Destroying an ACTIVE node: ~CubeBathymetry stops the worker before any member
+// the job runner uses is destroyed.
+TEST_F(PublishInFlight, DestructionJoinsTheRunningJobAndDropsTheWaitingOne)
+{
+  startWithJobsInFlight();
+  exe_.remove_node(node_->get_node_base_interface());
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    node_.reset();
+  }
+  EXPECT_GE(elapsedS(start), 0.25) << "destruction did not wait for the running job";
+  EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran";
+  expectNothingAfter(1, 1);
 }
 
 namespace

@@ -1617,6 +1617,11 @@ private:
   // The worker uses phase_timings_ (declared earlier, so destroyed later) and
   // the throttles above; ~CubeBathymetry ends it before anything else anyway.
   std::unique_ptr<cube::CoalescingWorker<GridPublishJob>> publish_worker_;
+  // Test-only (CubeBathymetryTestAccess): called at the start of every grid
+  // publish job, on the thread that runs it, with whether the job carries a
+  // `grid` and how many ~/tiles tiles. Empty in production. Set only while no
+  // job runs; the worker's mutex orders the set before the job that reads it.
+  std::function<void(bool, std::size_t)> publish_job_test_hook_;
 
   /// A cycle submitted while the previous one is still waiting replaces its
   /// `grid` (only the newest window matters) and adds its tiles, newest per
@@ -1649,6 +1654,9 @@ private:
   /// it would end the node.
   void runGridPublishJob(GridPublishJob & job)
   {
+    if (publish_job_test_hook_) {
+      publish_job_test_hook_(job.has_ca, job.tiles.size());
+    }
     if (job.submitted != std::chrono::steady_clock::time_point{}) {
       phase_timings_.add("worker_wait", secondsSince(job.submitted));
     }
