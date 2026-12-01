@@ -94,6 +94,9 @@ struct NodeStats
   uint64_t grids_unplaced = 0;
   /// not convertible, no elevation layer, or unusable geometry
   uint64_t grids_rejected = 0;
+  /// stamped before the last `~/reset` and delivered after it: the grids the
+  /// source built before ITS reset that were still queued (see SourceState::reset_gate_ns)
+  uint64_t grids_before_reset = 0;
   uint64_t areas_received = 0;
   uint64_t areas_rejected = 0;
   /// assessment passes that published
@@ -154,6 +157,11 @@ public:
   /// much (metres, radians) before the node calls the map frame moved.
   static constexpr double kGeorefTranslationTolerance = 0.01;
   static constexpr double kGeorefRotationTolerance = 1.0e-6;
+
+  /// A grid ignored by the reset gate that is stamped more than this before the
+  /// reset (seconds) is logged as a WARN (the source may be on another clock),
+  /// otherwise as an INFO: the queue the gate exists for is a few seconds deep.
+  static constexpr double kResetGateWarnSeconds = 60.0;
 
   /// Most definitions of one area id kept while the raster georeference is not
   /// available yet to project them (the lowest stamp is dropped first).
@@ -266,11 +274,32 @@ private:
     std::optional<grid_map::GridMap> unplaced_grid;
     bool resolution_warned = false;
     bool uncertainty_warned = false;
+    /// The reset gate (node clock, ns; 0: none). A `~/reset` sets it to the time of
+    /// the reset, and until it is cleared a grid stamped before it is ignored: the
+    /// grids the source published before its own reset that were still queued when
+    /// this node's reset ran (reliable, depth 10, 5 MB each under load), which the
+    /// executor delivers after the service and which would otherwise fold the
+    /// previous run's coverage straight back in. Cleared by the first grid of this
+    /// source stamped at or after it: one publisher's samples arrive in the order
+    /// they were written, so nothing built before the reset can follow that grid,
+    /// and from there every grid is judged as before the reset. Also cleared when
+    /// the node clock reads earlier than the gate (it was set back, a simulation
+    /// restarted: no stamp on the new timeline can be compared with it), and by a
+    /// configure, which builds a new SourceState. See onGrid and resetSession.
+    int64_t reset_gate_ns = 0;
+    /// Grids ignored by the current gate, for the line logged when it clears.
+    uint64_t ignored_by_gate = 0;
+    /// Stamp of the latest grid of this source with a non-zero one (ns), for the
+    /// reset's check that the source's stamps are not ahead of this node's clock. The
+    /// latest, not the newest: after the clock was set back, the old timeline's
+    /// stamps must not keep reading as "ahead".
+    int64_t last_stamp_ns = 0;
     /// Last time each repeating warning was logged for this source: the throttle
     /// is per source, so one noisy source cannot hide another's warning.
     LogThrottle last_unplaced_warn;
     LogThrottle last_convert_warn;
     LogThrottle last_rejected_warn;
+    LogThrottle last_gate_log;
     rclcpp::Subscription<grid_map_msgs::msg::GridMap>::SharedPtr subscription;
   };
 
@@ -766,6 +795,11 @@ private:
     }
     SourceState & source = *sources_[index];
     ++stats_.grids_received;
+    // Before the conversion: an ignored grid costs nothing more, so a backlog of
+    // pre-reset grids drains at once.
+    if (ignoredByResetGate(source, msg)) {
+      return;
+    }
 
     grid_map::GridMap grid;
     try {
@@ -806,6 +840,90 @@ private:
       return;
     }
     foldGrid(source, grid, frame, source_from_raster);
+  }
+
+  /// True when `msg` is a grid the source built before the last `~/reset`, which
+  /// must not be folded into the new session (see SourceState::reset_gate_ns).
+  ///
+  /// The stamp is what the CUBE puts on its grid: GridMap::setTimestamp, which
+  /// GridMapRosConverter::toMessage writes to header.stamp, of the header stamp of
+  /// the latest soundings message that changed its sheet (sheetStampNs and
+  /// GeoMapSheet::addSoundings; grid_map_msgs has no other stamp, its `info` carries
+  /// geometry only). That message arrived before the CUBE's reset, so every grid of
+  /// the session before it is stamped no later than that reset, which runs before
+  /// this node's (the reset order
+  /// the demo and reset_cube_nodes.sh keep), so it is older than the gate as long as
+  /// the soundings are stamped on this node's clock: the system clock of the host, or
+  /// the same /clock under use_sim_time (the scorer already relies on that for the
+  /// water_surface_max_age check of the tide transform). A fresh grid can be dropped
+  /// too: the first one or two after the CUBE reset can carry soundings stamped
+  /// before this reset (the CUBE's soundings queue, its reset ran first); that costs
+  /// nothing, because the CUBE sends every resident tile of its window again on every
+  /// cycle (prepareCaGrid), so the next grid brings the same cells with a newer stamp.
+  ///
+  /// A zero stamp says nothing about when the grid was built, so the gate cannot
+  /// judge it and lets it through, as before (and does not clear on it).
+  bool ignoredByResetGate(SourceState & source, const grid_map_msgs::msg::GridMap & msg)
+  {
+    const int64_t stamp_ns = rclcpp::Time(msg.header.stamp).nanoseconds();
+    if (stamp_ns != 0) {
+      source.last_stamp_ns = stamp_ns;
+    }
+    if (source.reset_gate_ns == 0 || stamp_ns == 0) {
+      return false;
+    }
+    const int64_t now_ns = get_clock()->now().nanoseconds();
+    if (now_ns < source.reset_gate_ns) {
+      RCLCPP_WARN(get_logger(),
+        "Source '%s' (%s): the node clock (%.3f s) reads earlier than the reset (%.3f s): it was "
+        "set back (a simulation restarted?), so the grid stamps cannot be compared with the reset "
+        "any more and this source's grids are used from here on, whatever their stamp. %lu "
+        "grid(s) from before the reset were ignored.", source.name.c_str(), source.topic.c_str(),
+        static_cast<double>(now_ns) * 1.0e-9,
+        static_cast<double>(source.reset_gate_ns) * 1.0e-9,
+        static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
+      clearResetGate(source);
+      return false;
+    }
+    if (stamp_ns >= source.reset_gate_ns) {
+      RCLCPP_INFO(get_logger(),
+        "Source '%s' (%s): first grid from after the reset; %lu grid(s) from before the reset "
+        "ignored.", source.name.c_str(), source.topic.c_str(),
+        static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
+      clearResetGate(source);
+      return false;
+    }
+    ++stats_.grids_before_reset;
+    ++source.ignored_by_gate;
+    if (mayWarn(&source.last_gate_log)) {
+      const double before_s = static_cast<double>(source.reset_gate_ns - stamp_ns) * 1.0e-9;
+      // A few seconds is the queue the gate exists for. Much more is either a source
+      // that had not changed for that long before the reset, or one whose stamps are
+      // not on this node's clock (a bag replayed without use_sim_time), whose grids
+      // would be ignored until the clock is set back.
+      if (before_s > kResetGateWarnSeconds) {
+        RCLCPP_WARN(get_logger(),
+          "Source '%s' (%s): ignoring a grid stamped %.3f s before the last reset (%lu so far). "
+          "If this goes on, the source's stamps are not on this node's clock (use_sim_time?), and "
+          "no grid of it is used until one is stamped after the reset.", source.name.c_str(),
+          source.topic.c_str(), before_s,
+          static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
+      } else {
+        RCLCPP_INFO(get_logger(),
+          "Source '%s' (%s): ignoring a grid stamped %.3f s before the last reset (%lu so far): "
+          "built before the source's own reset and delivered after this one.",
+          source.name.c_str(), source.topic.c_str(), before_s,
+          static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
+      }
+    }
+    return true;
+  }
+
+  static void clearResetGate(SourceState & source)
+  {
+    source.reset_gate_ns = 0;
+    source.ignored_by_gate = 0;
+    source.last_gate_log = LogThrottle{};
   }
 
   /// Fold a placed grid into its source's union. The source counts as placed from
@@ -918,6 +1036,16 @@ private:
   /// not zero, and callback_exceptions is evidence of a fault. When active and the
   /// areas are projected, the emptied result is published at once
   /// (publishEmptyAssessment); when inactive, it does so on the next activation.
+  /// Emptying the unions is not enough on its own: the grids a source published
+  /// before ITS reset may still be queued for this node (the subscription is reliable,
+  /// depth 10, and a grid is 5 MB, so under load several wait), and the executor
+  /// delivers them after this handler returns. In the demo run of 2026-10-23 08:37
+  /// that brought the previous run's union back (0 cells held right after the
+  /// reset, 367507 ten seconds later, about the 373602 before it) while the CUBE's
+  /// own grids after its reset held 2 fresh tiles. So every source gets a reset
+  /// gate at the node clock's now (SourceState::reset_gate_ns, ignoredByResetGate).
+  /// A reset while inactive arms it too: the grid subscriptions are not lifecycle
+  /// managed, so grids are folded in while inactive as well.
   /// Refuses, changing nothing, when the map frame has moved since the georeference was
   /// captured: the service keeps the georeference, so that state needs the lifecycle walk,
   /// which captures it again.
@@ -938,7 +1066,21 @@ private:
       return false;
     }
     const std::size_t cells = heldCells();
+    // The reset gate (SourceState::reset_gate_ns): grids stamped before this are the
+    // old session's. Zero under use_sim_time before /clock starts, which arms no gate
+    // (no stamp is older than zero; a grid can only be stamped zero then anyway).
+    const int64_t reset_ns = get_clock()->now().nanoseconds();
+    std::string ahead;
     for (auto & source : sources_) {
+      if (reset_ns > 0 && source->last_stamp_ns > reset_ns) {
+        ahead += (ahead.empty() ? "" : ", ") + std::string("'") + source->name + "' (" +
+          std::to_string(static_cast<double>(source->last_stamp_ns - reset_ns) * 1.0e-9) +
+          " s)";
+      }
+    }
+    for (auto & source : sources_) {
+      clearResetGate(*source);
+      source->reset_gate_ns = reset_ns;
       source->accumulator.clear();
       source->have_grid = false;
       // A kept unplaced grid would be folded in on the next tick and bring the old
@@ -964,10 +1106,21 @@ private:
       // Nothing can be published while inactive; the next activation does it.
       publish_empty_on_activate_ = true;
     }
+    if (!ahead.empty()) {
+      // The gate assumes the sources stamp on this node's clock; a source whose grids
+      // were already stamped after the reset is ahead of it, and a grid it built before
+      // its own reset can pass the gate.
+      RCLCPP_WARN(get_logger(),
+        "Reset: the latest grid of %s was stamped after this reset, by that much: its stamps "
+        "are ahead of this node's clock, so a grid it built before its own reset may still be "
+        "folded in.", ahead.c_str());
+    }
     *message = std::to_string(cells) + " cell(s) dropped from " +
       std::to_string(sources_.size()) + " source(s); " + std::to_string(areas_.size()) +
-      " area(s), the georeference and the counters kept; node is " +
-      (active ? "active" : "inactive: nothing is assessed until activated");
+      " area(s), the georeference and the counters kept; " +
+      (reset_ns > 0 ?
+      "a grid stamped before the reset is ignored until each source sends a newer one; " :
+      "") + "node is " + (active ? "active" : "inactive: nothing is assessed until activated");
     return true;
   }
 
@@ -1266,12 +1419,14 @@ private:
     RCLCPP_INFO(get_logger(),
       "Holding %zu cell(s) with elevation over %zu source(s), %zu allocated of max_held_cells "
       "%ld, %.1f MB; grids %lu received, %lu placed, %lu unplaced, %lu rejected, %lu over "
-      "max_held_cells; areas %lu received, %lu rejected, %zu held.",
+      "max_held_cells, %lu from before a reset ignored; areas %lu received, %lu rejected, %zu "
+      "held.",
       cells, sources_.size(), heldCells(),
       static_cast<long>(max_held_cells_),  // NOLINT(runtime/int)
       static_cast<double>(bytes) / 1.0e6, n(stats_.grids_received),
       n(stats_.grids_placed), n(stats_.grids_unplaced), n(stats_.grids_rejected),
-      n(stats_.grids_over_held_limit), n(stats_.areas_received), n(stats_.areas_rejected),
+      n(stats_.grids_over_held_limit), n(stats_.grids_before_reset), n(stats_.areas_received),
+      n(stats_.areas_rejected),
       registry_ ? registry_->areas().size() : static_cast<std::size_t>(0));
     RCLCPP_INFO(get_logger(),
       "Assessments: %lu published; ticks without one: %lu waiting for an unplaced source, %lu "
