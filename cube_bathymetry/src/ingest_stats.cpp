@@ -1,0 +1,312 @@
+// Copyright 2026 Center for Coastal and Ocean Mapping & NOAA-UNH Joint
+// Hydrographic Center, University of New Hampshire
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+#include "cube_bathymetry/ingest_stats.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace cube
+{
+
+void DurationSummary::add(double seconds)
+{
+  if (!std::isfinite(seconds)) {
+    return;
+  }
+  ++count;
+  sum_s += seconds;
+  max_s = std::max(max_s, seconds);
+}
+
+void PhaseTimings::add(const std::string & phase, double seconds)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  durations_[phase].add(seconds);
+}
+
+void PhaseTimings::count(const std::string & counter, std::size_t n)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  counters_[counter] += n;
+}
+
+std::map<std::string, DurationSummary> PhaseTimings::takeDurations()
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::map<std::string, DurationSummary> out;
+  out.swap(durations_);
+  return out;
+}
+
+std::map<std::string, std::size_t> PhaseTimings::takeCounters()
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::map<std::string, std::size_t> out;
+  out.swap(counters_);
+  return out;
+}
+
+std::size_t IngestReport::sequence_missing() const
+{
+  std::size_t n = 0;
+  for (const auto & s : sources) {
+    n += s.sequence_missing;
+  }
+  return n;
+}
+
+std::size_t IngestReport::stamp_estimated_missing() const
+{
+  std::size_t n = 0;
+  for (const auto & s : sources) {
+    n += s.stamp_estimated_missing;
+  }
+  return n;
+}
+
+IngestStats::IngestStats(
+  double gap_factor, std::size_t period_window, std::size_t min_intervals,
+  double stall_threshold_s)
+: gap_factor_(gap_factor > 1.0 ? gap_factor : 1.8),
+  period_window_(std::max<std::size_t>(period_window, 1)),
+  min_intervals_(std::max<std::size_t>(std::min(min_intervals, period_window_), 1)),
+  stall_threshold_s_(stall_threshold_s > 0.0 ? stall_threshold_s : 0.5)
+{
+}
+
+double IngestStats::median(const std::deque<double> & values) const
+{
+  if (values.empty()) {
+    return 0.0;
+  }
+  std::vector<double> v(values.begin(), values.end());
+  const std::size_t mid = v.size() / 2;
+  std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(mid), v.end());
+  double m = v[mid];
+  if (v.size() % 2 == 0) {
+    // Even count: the mean of the two middle values.
+    const double lower = *std::max_element(
+      v.begin(), v.begin() + static_cast<std::ptrdiff_t>(mid));
+    m = 0.5 * (m + lower);
+  }
+  return m;
+}
+
+void IngestStats::record(const IngestSample & sample)
+{
+  if (window_start_ns_ == 0) {
+    window_start_ns_ = sample.callback_ns;
+  }
+  ++received_;
+
+  // Executor-side lag: the gap since the previous callback, and how long this
+  // message sat in the subscription queue.
+  if (last_callback_ns_ != 0 && sample.callback_ns >= last_callback_ns_) {
+    const double gap = 1e-9 * static_cast<double>(sample.callback_ns - last_callback_ns_);
+    max_callback_gap_s_ = std::max(max_callback_gap_s_, gap);
+    if (gap > stall_threshold_s_) {
+      ++stalls_;
+    }
+  }
+  last_callback_ns_ = sample.callback_ns;
+  if (sample.received_ns > 0 && sample.callback_ns >= sample.received_ns) {
+    queue_wait_.add(1e-9 * static_cast<double>(sample.callback_ns - sample.received_ns));
+  }
+
+  SourceState & state = sources_[sample.source];
+  SourceReport & w = state.window;
+  w.source = sample.source;
+  ++w.received;
+  w.age.add(sample.now_s - sample.stamp_s);
+
+  // Exact gap detection from the publisher's own numbering, per publisher.
+  if (sample.sequence != IngestSample::kNoSequence && sample.sequence != 0) {
+    w.has_sequence = true;
+    auto it = state.last_sequence.find(sample.publisher);
+    if (it == state.last_sequence.end()) {
+      state.last_sequence.emplace(sample.publisher, sample.sequence);
+    } else if (sample.sequence > it->second) {
+      w.sequence_missing += static_cast<std::size_t>(sample.sequence - it->second - 1);
+      it->second = sample.sequence;
+    } else {
+      ++w.sequence_out_of_order;
+    }
+  }
+
+  // Heuristic gap detection from header stamps against the median period.
+  if (state.have_stamp) {
+    const double interval = sample.stamp_s - state.last_stamp_s;
+    if (!(interval > 0.0)) {
+      ++w.stamp_not_advancing;
+    } else {
+      w.max_interval_s = std::max(w.max_interval_s, interval);
+      const double period = state.intervals.size() >= min_intervals_ ?
+        median(state.intervals) : 0.0;
+      bool is_gap = false;
+      if (period > 0.0 && interval > gap_factor_ * period) {
+        is_gap = true;
+        ++w.stamp_gaps;
+        const double ratio = std::round(interval / period);
+        if (ratio > 1.0) {
+          w.stamp_estimated_missing += static_cast<std::size_t>(ratio) - 1;
+        }
+      }
+      // A gap is not a period sample: one outage must not drag the median up
+      // and hide the next one.
+      if (!is_gap) {
+        state.intervals.push_back(interval);
+        while (state.intervals.size() > period_window_) {
+          state.intervals.pop_front();
+        }
+      }
+    }
+  }
+  if (!state.have_stamp || sample.stamp_s > state.last_stamp_s) {
+    state.last_stamp_s = sample.stamp_s;
+    state.have_stamp = true;
+  }
+}
+
+void IngestStats::recordCallbackDuration(double seconds)
+{
+  callback_busy_.add(seconds);
+}
+
+IngestReport IngestStats::take(std::int64_t now_ns)
+{
+  IngestReport report;
+  if (window_start_ns_ != 0 && now_ns > window_start_ns_) {
+    report.window_s = 1e-9 * static_cast<double>(now_ns - window_start_ns_);
+  }
+  report.received = received_;
+  report.queue_wait = queue_wait_;
+  report.callback_busy = callback_busy_;
+  report.max_callback_gap_s = max_callback_gap_s_;
+  report.stalls = stalls_;
+  if (report.window_s > 0.0) {
+    const double rate = static_cast<double>(received_) / report.window_s;
+    report.estimated_max_backlog = queue_wait_.max_s * rate;
+  }
+  for (auto & entry : sources_) {
+    SourceState & state = entry.second;
+    SourceReport w = state.window;
+    w.source = entry.first;
+    w.period_s = state.intervals.size() >= min_intervals_ ? median(state.intervals) : 0.0;
+    report.sources.push_back(std::move(w));
+    state.window = SourceReport{};
+  }
+
+  window_start_ns_ = now_ns;
+  received_ = 0;
+  queue_wait_ = DurationSummary{};
+  callback_busy_ = DurationSummary{};
+  max_callback_gap_s_ = 0.0;
+  stalls_ = 0;
+  return report;
+}
+
+void IngestStats::clear()
+{
+  sources_.clear();
+  window_start_ns_ = 0;
+  last_callback_ns_ = 0;
+  received_ = 0;
+  queue_wait_ = DurationSummary{};
+  callback_busy_ = DurationSummary{};
+  max_callback_gap_s_ = 0.0;
+  stalls_ = 0;
+}
+
+namespace
+{
+
+std::string ms(double seconds)
+{
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.0f", 1e3 * seconds);
+  return buf;
+}
+
+std::string fixed(double value, int decimals)
+{
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.*f", decimals, value);
+  return buf;
+}
+
+}  // namespace
+
+std::string formatIngestReport(
+  const IngestReport & report, std::size_t queue_depth,
+  const std::map<std::string, DurationSummary> & phases,
+  const std::map<std::string, std::size_t> & counters)
+{
+  std::ostringstream out;
+  const double rate = report.window_s > 0.0 ?
+    static_cast<double>(report.received) / report.window_s : 0.0;
+  out << "Soundings ingest over " << fixed(report.window_s, 1) << " s: " <<
+    report.received << " msgs (" << fixed(rate, 1) << "/s); missing by publisher seq " <<
+    report.sequence_missing() << ", est. missing by stamp gaps " <<
+    report.stamp_estimated_missing() << "; queue wait max " << ms(report.queue_wait.max_s) <<
+    " ms mean " << ms(report.queue_wait.mean()) << " ms (~" <<
+    fixed(report.estimated_max_backlog, 0) << " of depth " << queue_depth <<
+    " queued at worst); callback busy " <<
+    fixed(report.window_s > 0.0 ? 100.0 * report.callback_busy.sum_s / report.window_s : 0.0, 0) <<
+    "% (max " << ms(report.callback_busy.max_s) << " ms); longest gap between callbacks " <<
+    ms(report.max_callback_gap_s) << " ms, " << report.stalls << " over the stall threshold";
+  for (const auto & s : report.sources) {
+    out << " | " << s.source << ": " << s.received << " msgs, seq missing ";
+    if (s.has_sequence) {
+      out << s.sequence_missing;
+      if (s.sequence_out_of_order > 0) {
+        out << " (+" << s.sequence_out_of_order << " out of order)";
+      }
+    } else {
+      out << "n/a";
+    }
+    out << ", stamp gaps " << s.stamp_gaps << " (~" << s.stamp_estimated_missing <<
+      " msgs; period " << (s.period_s > 0.0 ? fixed(s.period_s, 3) + " s" : "unknown") <<
+      ", longest " << fixed(s.max_interval_s, 3) << " s)";
+    if (s.stamp_not_advancing > 0) {
+      out << ", " << s.stamp_not_advancing << " stamps not advancing";
+    }
+    out << ", age mean " << ms(s.age.mean()) << " max " << ms(s.age.max_s) << " ms";
+  }
+  if (!phases.empty() || !counters.empty()) {
+    out << " || publish:";
+    for (const auto & p : phases) {
+      out << " " << p.first << " " << p.second.count << "x mean " << ms(p.second.mean()) <<
+        " max " << ms(p.second.max_s) << " ms;";
+    }
+    for (const auto & c : counters) {
+      out << " " << c.first << " " << c.second << ";";
+    }
+  }
+  return out.str();
+}
+
+}  // namespace cube

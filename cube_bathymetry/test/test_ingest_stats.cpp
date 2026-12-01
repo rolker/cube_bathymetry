@@ -1,0 +1,390 @@
+// Copyright 2026 Center for Coastal and Ocean Mapping & NOAA-UNH Joint
+// Hydrographic Center, University of New Hampshire
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+// Soundings drop/lag accounting (IngestStats): exact gaps from the publisher's
+// sequence numbers, heuristic gaps from header stamps against the median period,
+// message age, queue wait and backlog, and executor stalls. No ROS: every sample
+// is built by hand, so each number in a report is one the test chose.
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "cube_bathymetry/ingest_stats.h"
+
+namespace
+{
+
+constexpr std::int64_t kSecond = 1000000000LL;
+constexpr std::int64_t kT0 = 1000 * kSecond;   // system-clock origin of each test
+
+cube::IngestSample sample(
+  const std::string & source, double stamp_s, std::uint64_t seq = cube::IngestSample::kNoSequence,
+  const std::string & publisher = "pub")
+{
+  cube::IngestSample s;
+  s.source = source;
+  s.publisher = publisher;
+  s.sequence = seq;
+  s.stamp_s = stamp_s;
+  s.now_s = stamp_s;   // age 0 unless a test sets it
+  s.callback_ns = kT0 + static_cast<std::int64_t>(stamp_s * 1e9);
+  s.received_ns = s.callback_ns;   // no queue wait unless a test sets it
+  return s;
+}
+
+const cube::SourceReport & sourceIn(const cube::IngestReport & r, const std::string & name)
+{
+  for (const auto & s : r.sources) {
+    if (s.source == name) {
+      return s;
+    }
+  }
+  static const cube::SourceReport none;
+  ADD_FAILURE() << "no source " << name << " in the report";
+  return none;
+}
+
+}  // namespace
+
+// Publisher sequence numbers give the exact count of messages never taken.
+TEST(IngestStats, SequenceGapsAreCountedExactly)
+{
+  cube::IngestStats stats;
+  const std::vector<std::uint64_t> seqs = {1, 2, 3, 5, 6, 9};
+  for (std::size_t i = 0; i < seqs.size(); ++i) {
+    stats.record(sample("bluefin/mbes", 0.1 * static_cast<double>(seqs[i]), seqs[i]));
+  }
+  const auto report = stats.take(kT0 + 2 * kSecond);
+  const auto & s = sourceIn(report, "bluefin/mbes");
+  EXPECT_TRUE(s.has_sequence);
+  EXPECT_EQ(s.received, 6u);
+  EXPECT_EQ(s.sequence_missing, 3u) << "4, 7 and 8 never arrived";
+  EXPECT_EQ(report.sequence_missing(), 3u);
+  EXPECT_EQ(s.sequence_out_of_order, 0u);
+}
+
+// A repeated or older sequence number is out of order, not a negative gap.
+TEST(IngestStats, SequenceGoingBackwardsIsOutOfOrder)
+{
+  cube::IngestStats stats;
+  stats.record(sample("a", 0.1, 10));
+  stats.record(sample("a", 0.2, 12));
+  stats.record(sample("a", 0.3, 11));
+  stats.record(sample("a", 0.4, 12));
+  stats.record(sample("a", 0.5, 13));
+  const auto & s = sourceIn(stats.take(kT0 + kSecond), "a");
+  EXPECT_EQ(s.sequence_missing, 1u) << "11 was missing when 12 arrived";
+  EXPECT_EQ(s.sequence_out_of_order, 2u);
+}
+
+// Sequence numbers are per publisher: two publishers under one frame_id (a driver
+// restart, or two nodes) interleave without inventing gaps.
+TEST(IngestStats, SequenceIsTrackedPerPublisher)
+{
+  cube::IngestStats stats;
+  for (std::uint64_t i = 1; i <= 20; ++i) {
+    stats.record(sample("a", 0.05 * static_cast<double>(i), 100 + i, (i % 2) ? "p1" : "p2"));
+  }
+  const auto & s = sourceIn(stats.take(kT0 + kSecond), "a");
+  // p1 sees 101, 103, ... and p2 102, 104, ...: one missing between each pair.
+  EXPECT_EQ(s.sequence_missing, 18u);
+
+  cube::IngestStats stats2;
+  for (std::uint64_t i = 1; i <= 20; ++i) {
+    stats2.record(sample("a", 0.05 * static_cast<double>(i), i, (i % 2) ? "p1" : "p2"));
+  }
+  stats2.record(sample("a", 1.05, 1, "p3"));   // a new publisher starts at 1
+  const auto & s2 = sourceIn(stats2.take(kT0 + 2 * kSecond), "a");
+  EXPECT_EQ(s2.sequence_out_of_order, 0u);
+}
+
+// Without sequence numbers (the rmw sentinel, or zero) nothing is claimed.
+TEST(IngestStats, NoSequenceMeansNoSequenceClaim)
+{
+  cube::IngestStats stats;
+  for (int i = 0; i < 5; ++i) {
+    stats.record(sample("a", 0.1 * i, cube::IngestSample::kNoSequence));
+    stats.record(sample("b", 0.1 * i, 0));
+  }
+  const auto report = stats.take(kT0 + kSecond);
+  EXPECT_FALSE(sourceIn(report, "a").has_sequence);
+  EXPECT_FALSE(sourceIn(report, "b").has_sequence);
+  EXPECT_EQ(report.sequence_missing(), 0u);
+  EXPECT_NE(cube::formatIngestReport(report, 5, {}, {}).find("seq missing n/a"),
+    std::string::npos);
+}
+
+// A steady 10 Hz source with one 0.3 s hole: one gap, two messages estimated missing.
+TEST(IngestStats, StampGapAgainstTheMedianPeriod)
+{
+  cube::IngestStats stats;
+  double t = 0.0;
+  for (int i = 0; i < 20; ++i, t += 0.1) {
+    stats.record(sample("a", t));
+  }
+  t += 0.2;   // two clouds (t and t + 0.1) never arrive
+  for (int i = 0; i < 5; ++i, t += 0.1) {
+    stats.record(sample("a", t));
+  }
+  const auto & s = sourceIn(stats.take(kT0 + 5 * kSecond), "a");
+  EXPECT_EQ(s.stamp_gaps, 1u);
+  EXPECT_EQ(s.stamp_estimated_missing, 2u);
+  EXPECT_NEAR(s.period_s, 0.1, 1e-9) << "the gap must not drag the median up";
+  EXPECT_NEAR(s.max_interval_s, 0.3, 1e-9);
+}
+
+// Ping-rate jitter (a sonar's period follows depth) is not a gap.
+TEST(IngestStats, JitterBelowTheFactorIsNotAGap)
+{
+  cube::IngestStats stats;
+  double t = 0.0;
+  const double jitter[] = {0.08, 0.12, 0.1, 0.15, 0.07, 0.11};
+  for (int i = 0; i < 60; ++i) {
+    t += jitter[i % 6];
+    stats.record(sample("a", t));
+  }
+  const auto & s = sourceIn(stats.take(kT0 + 10 * kSecond), "a");
+  EXPECT_EQ(s.stamp_gaps, 0u);
+  EXPECT_GT(s.period_s, 0.09);
+  EXPECT_LT(s.period_s, 0.12);
+}
+
+// Until enough intervals are seen there is no period, so no gap can be claimed.
+TEST(IngestStats, NoGapBeforeThePeriodIsKnown)
+{
+  cube::IngestStats stats(1.8, 64, 8);
+  stats.record(sample("a", 0.0));
+  stats.record(sample("a", 0.1));
+  stats.record(sample("a", 5.0));   // a long hole, but only one interval known
+  const auto & s = sourceIn(stats.take(kT0 + 6 * kSecond), "a");
+  EXPECT_EQ(s.stamp_gaps, 0u);
+  EXPECT_DOUBLE_EQ(s.period_s, 0.0);
+}
+
+// Each source has its own period: a 2 Hz source next to a 20 Hz one is not gappy.
+TEST(IngestStats, SourcesHaveTheirOwnPeriods)
+{
+  cube::IngestStats stats;
+  for (int i = 0; i < 200; ++i) {
+    stats.record(sample("fast", 0.05 * i));
+    if (i % 10 == 0) {
+      stats.record(sample("slow", 0.05 * i));
+    }
+  }
+  const auto report = stats.take(kT0 + 10 * kSecond);
+  EXPECT_EQ(sourceIn(report, "fast").stamp_gaps, 0u);
+  EXPECT_EQ(sourceIn(report, "slow").stamp_gaps, 0u);
+  EXPECT_NEAR(sourceIn(report, "slow").period_s, 0.5, 1e-9);
+  EXPECT_EQ(sourceIn(report, "fast").received, 200u);
+  EXPECT_EQ(sourceIn(report, "slow").received, 20u);
+}
+
+// A repeated or older stamp is counted, not taken as an interval.
+TEST(IngestStats, StampsThatDoNotAdvanceAreCounted)
+{
+  cube::IngestStats stats;
+  for (int i = 0; i < 12; ++i) {
+    stats.record(sample("a", 0.1 * i));
+  }
+  stats.record(sample("a", 1.1));   // same stamp again
+  stats.record(sample("a", 0.5));   // older
+  stats.record(sample("a", 1.2));   // back on cadence
+  const auto & s = sourceIn(stats.take(kT0 + 2 * kSecond), "a");
+  EXPECT_EQ(s.stamp_not_advancing, 2u);
+  EXPECT_EQ(s.stamp_gaps, 0u) << "1.1 -> 1.2 is one period, not measured from 0.5";
+}
+
+// Age is the node clock at callback entry minus the header stamp.
+TEST(IngestStats, AgeIsNowMinusStamp)
+{
+  cube::IngestStats stats;
+  auto a = sample("a", 10.0);
+  a.now_s = 10.25;
+  auto b = sample("a", 10.1);
+  b.now_s = 10.15;
+  stats.record(a);
+  stats.record(b);
+  const auto & s = sourceIn(stats.take(kT0 + 11 * kSecond), "a");
+  EXPECT_EQ(s.age.count, 2u);
+  EXPECT_NEAR(s.age.max_s, 0.25, 1e-9);
+  EXPECT_NEAR(s.age.mean(), 0.15, 1e-9);
+}
+
+// Queue wait is callback entry minus middleware receipt; the backlog estimate is
+// the worst wait times the window's arrival rate.
+TEST(IngestStats, QueueWaitAndBacklog)
+{
+  cube::IngestStats stats;
+  // 100 messages over 10 s (10/s); the worst waited 2 s in the queue.
+  for (int i = 0; i < 100; ++i) {
+    cube::IngestSample s = sample("a", 0.1 * i);
+    s.callback_ns = kT0 + i * (kSecond / 10);
+    s.received_ns = s.callback_ns - (i == 50 ? 2 * kSecond : kSecond / 100);
+    stats.record(s);
+  }
+  const auto report = stats.take(kT0 + 10 * kSecond);
+  EXPECT_NEAR(report.window_s, 10.0, 1e-9);
+  EXPECT_EQ(report.received, 100u);
+  EXPECT_NEAR(report.queue_wait.max_s, 2.0, 1e-9);
+  EXPECT_NEAR(report.estimated_max_backlog, 20.0, 1e-6);
+  EXPECT_NE(cube::formatIngestReport(report, 200, {}, {}).find("~20 of depth 200"),
+    std::string::npos);
+}
+
+// A receipt time of zero (rmw did not provide one) is not a wait.
+TEST(IngestStats, UnknownReceiptTimeIsNotAWait)
+{
+  cube::IngestStats stats;
+  auto s = sample("a", 1.0);
+  s.received_ns = 0;
+  stats.record(s);
+  EXPECT_EQ(stats.take(kT0 + 2 * kSecond).queue_wait.count, 0u);
+}
+
+// The longest gap between callbacks, and the gaps above the stall threshold.
+TEST(IngestStats, CallbackGapsAndStalls)
+{
+  cube::IngestStats stats(1.8, 64, 8, 0.5);
+  const std::int64_t at[] = {0, 100, 200, 900, 1000, 1700, 1800};   // ms
+  for (std::int64_t ms : at) {
+    cube::IngestSample s = sample("a", 0.001 * static_cast<double>(ms));
+    s.callback_ns = kT0 + ms * 1000000LL;
+    stats.record(s);
+  }
+  const auto report = stats.take(kT0 + 2 * kSecond);
+  EXPECT_NEAR(report.max_callback_gap_s, 0.7, 1e-9);
+  EXPECT_EQ(report.stalls, 2u);
+}
+
+// take() closes the window: counters restart, but the per-source cursors carry
+// over, so a hole that spans the window boundary is still found, once.
+TEST(IngestStats, TakeResetsTheWindowButKeepsTheCursors)
+{
+  cube::IngestStats stats;
+  std::uint64_t seq = 1;
+  double t = 0.0;
+  for (int i = 0; i < 20; ++i, t += 0.1) {
+    stats.record(sample("a", t, seq++));
+  }
+  const auto first = stats.take(kT0 + 2 * kSecond);
+  EXPECT_EQ(sourceIn(first, "a").received, 20u);
+  EXPECT_EQ(first.sequence_missing(), 0u);
+
+  seq += 3;    // three numbered messages lost across the boundary
+  t += 0.3;
+  stats.record(sample("a", t, seq++));
+  const auto second = stats.take(kT0 + 4 * kSecond);
+  EXPECT_EQ(sourceIn(second, "a").received, 1u);
+  EXPECT_EQ(second.sequence_missing(), 3u);
+  EXPECT_EQ(sourceIn(second, "a").stamp_gaps, 1u);
+  EXPECT_EQ(sourceIn(second, "a").stamp_estimated_missing, 3u);
+  EXPECT_NEAR(second.window_s, 2.0, 1e-9);
+
+  const auto third = stats.take(kT0 + 6 * kSecond);
+  EXPECT_EQ(third.received, 0u);
+  EXPECT_EQ(third.sequence_missing(), 0u) << "the gap is reported once";
+  EXPECT_EQ(sourceIn(third, "a").received, 0u) << "a quiet source still appears";
+}
+
+// clear() forgets the cursors: the first message of a new session is not a gap.
+TEST(IngestStats, ClearForgetsTheCursors)
+{
+  cube::IngestStats stats;
+  for (std::uint64_t i = 1; i <= 20; ++i) {
+    stats.record(sample("a", 0.1 * static_cast<double>(i), i));
+  }
+  stats.clear();
+  stats.record(sample("a", 100.0, 500));
+  const auto report = stats.take(kT0 + 200 * kSecond);
+  EXPECT_EQ(report.sequence_missing(), 0u);
+  EXPECT_EQ(sourceIn(report, "a").stamp_gaps, 0u);
+}
+
+TEST(IngestStats, CallbackBusyIsSummed)
+{
+  cube::IngestStats stats;
+  stats.record(sample("a", 0.0));
+  stats.recordCallbackDuration(0.2);
+  stats.recordCallbackDuration(0.3);
+  const auto report = stats.take(kT0 + 10 * kSecond);
+  EXPECT_EQ(report.callback_busy.count, 2u);
+  EXPECT_NEAR(report.callback_busy.sum_s, 0.5, 1e-12);
+  EXPECT_NEAR(report.callback_busy.max_s, 0.3, 1e-12);
+  const std::string line = cube::formatIngestReport(report, 100, {}, {});
+  EXPECT_NE(line.find("callback busy 5%"), std::string::npos) << line;
+}
+
+// The log line names every source and every publish phase.
+TEST(IngestStats, FormatNamesSourcesAndPhases)
+{
+  cube::IngestStats stats;
+  for (std::uint64_t i = 1; i <= 10; ++i) {
+    stats.record(sample("bluefin/mbes", 0.1 * static_cast<double>(i), i));
+    stats.record(sample("redfish/mbes", 0.1 * static_cast<double>(i), i == 5 ? 6 : i));
+  }
+  std::map<std::string, cube::DurationSummary> phases;
+  phases["grid_snapshot"].add(0.040);
+  phases["grid_snapshot"].add(0.020);
+  std::map<std::string, std::size_t> counters{{"grid_jobs_coalesced", 2}};
+  const std::string line =
+    cube::formatIngestReport(stats.take(kT0 + 2 * kSecond), 200, phases, counters);
+  EXPECT_NE(line.find("bluefin/mbes: 10 msgs, seq missing 0"), std::string::npos) << line;
+  EXPECT_NE(line.find("redfish/mbes: 10 msgs, seq missing 1 (+1 out of order)"),
+    std::string::npos) << line;
+  EXPECT_NE(line.find("grid_snapshot 2x mean 30 max 40 ms"), std::string::npos) << line;
+  EXPECT_NE(line.find("grid_jobs_coalesced 2"), std::string::npos) << line;
+}
+
+// PhaseTimings is fed by the ingest thread and the publish worker at once.
+TEST(PhaseTimings, TwoThreadsCanFeedIt)
+{
+  cube::PhaseTimings timings;
+  auto feed = [&timings](const std::string & phase) {
+      for (int i = 0; i < 10000; ++i) {
+        timings.add(phase, 0.001);
+        timings.count("n");
+      }
+    };
+  std::thread a(feed, "a");
+  std::thread b(feed, "b");
+  std::size_t taken_a = 0;
+  std::size_t taken_b = 0;
+  std::size_t counted = 0;
+  for (int i = 0; i < 100; ++i) {
+    auto d = timings.takeDurations();
+    taken_a += d["a"].count;
+    taken_b += d["b"].count;
+    counted += timings.takeCounters()["n"];
+  }
+  a.join();
+  b.join();
+  auto d = timings.takeDurations();
+  taken_a += d["a"].count;
+  taken_b += d["b"].count;
+  counted += timings.takeCounters()["n"];
+  EXPECT_EQ(taken_a, 10000u) << "nothing is lost or counted twice across takes";
+  EXPECT_EQ(taken_b, 10000u);
+  EXPECT_EQ(counted, 20000u);
+}

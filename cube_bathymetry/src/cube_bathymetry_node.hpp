@@ -60,6 +60,7 @@
 #include "cube_bathymetry/gain_declaration.h"
 #include "cube_bathymetry/geo_map_sheet.h"
 #include "cube_bathymetry/grid_projection.h"
+#include "cube_bathymetry/ingest_stats.h"
 #include "geometry_msgs/msg/point_stamped.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
@@ -749,9 +750,18 @@ public:
     const std::int64_t queue_raw =
       declareOnce<int64_t>("soundings_queue_depth", kDefaultSoundingsQueueDepth, queue_desc);
     soundings_queue_depth_ = usableQueueDepthOrDefault(queue_raw);
+    // The callback takes the rmw message info too: the receipt time and the
+    // publisher's sequence number are what the drop/lag report is built from.
     ping_subscription_ = create_subscription<sensor_msgs::msg::PointCloud2>("soundings",
       rclcpp::SensorDataQoS().keep_last(soundings_queue_depth_),
-      std::bind(&CubeBathymetry::pingCallback, this, std::placeholders::_1));
+        [this](sensor_msgs::msg::PointCloud2::UniquePtr msg, const rclcpp::MessageInfo & info) {
+          soundingsCallback(msg, info);
+      });
+
+    // Drop/lag report cadence (wall seconds). Validated like the other timer
+    // intervals; the report itself is described at logIngestReport.
+    ingest_report_interval_s_ = usableIntervalOrDefault(
+      "ingest_report_interval", declareOnce<double>("ingest_report_interval", 30.0), 30.0);
 
     // SonarInfo curve delivery (#102): the driver declares the sensor's
     // angular-response calibration on a latched sibling topic (relative --
@@ -821,7 +831,7 @@ public:
     if (!draft_dir_.empty() && !save_timer_) {
       save_timer_ = create_wall_timer(
         std::chrono::duration<double>(save_interval_s_),
-        std::bind(&CubeBathymetry::saveDirtyTiles, this));
+        timedCallback("save", &CubeBathymetry::saveDirtyTiles));
       RCLCPP_INFO(get_logger(),
         "Draft-tile save timer started (interval=%.1fs)", save_interval_s_);
     }
@@ -829,7 +839,7 @@ public:
     if (!catalog_timer_) {
       catalog_timer_ = create_wall_timer(
         std::chrono::duration<double>(catalog_interval_s_),
-        std::bind(&CubeBathymetry::publishCatalog, this));
+        timedCallback("catalog", &CubeBathymetry::publishCatalog));
     }
     // Whole-tile refresh drain (#112). Independent of the ping path on purpose
     // -- see drainRefreshQueue. The tick is the same 5 s as the coverage
@@ -849,14 +859,25 @@ public:
       refresh_timer_ = rclcpp::create_timer(
         this, get_clock(),
         rclcpp::Duration::from_seconds(kRefreshDrainIntervalSeconds),
-        std::bind(&CubeBathymetry::drainRefreshQueue, this));
+        timedCallback("refresh_drain", &CubeBathymetry::drainRefreshQueue));
+    }
+    // Soundings drop/lag report. A new window starts here: the cursors of an
+    // earlier activation would count the inactive time as a gap, and messages
+    // taken (and discarded) while inactive as missing.
+    ingest_stats_.clear();
+    phase_timings_.takeDurations();
+    phase_timings_.takeCounters();
+    if (!ingest_report_timer_) {
+      ingest_report_timer_ = create_wall_timer(
+        std::chrono::duration<double>(ingest_report_interval_s_),
+        std::bind(&CubeBathymetry::logIngestReport, this));
     }
     // Disk-serve drain (#106): trickle from-disk catch-up of requested
     // evicted tiles. Only meaningful with a draft store to serve from.
     if (!draft_dir_.empty() && !disk_serve_timer_) {
       disk_serve_timer_ = create_wall_timer(
         std::chrono::duration<double>(disk_serve_interval_s_),
-        std::bind(&CubeBathymetry::drainDiskServeQueue, this));
+        timedCallback("disk_serve", &CubeBathymetry::drainDiskServeQueue));
     }
     return LifecycleNode::on_activate(state);
   }
@@ -882,6 +903,10 @@ public:
     if (refresh_timer_) {
       refresh_timer_->cancel();
       refresh_timer_.reset();
+    }
+    if (ingest_report_timer_) {
+      ingest_report_timer_->cancel();
+      ingest_report_timer_.reset();
     }
     // Pending catch-up work is dropped with the timer: requests are only
     // accepted while ACTIVE, and a consumer re-requests via the catalog
@@ -1069,6 +1094,10 @@ private:
       refresh_timer_->cancel();
       refresh_timer_.reset();
     }
+    if (ingest_report_timer_) {
+      ingest_report_timer_->cancel();
+      ingest_report_timer_.reset();
+    }
     disk_serve_queue_.clear();
     disk_serve_queued_.clear();
     // Symmetric teardown for the one conditionally-created subscription
@@ -1172,6 +1201,12 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr ping_subscription_;
   // Depth the soundings subscription was created with (soundings_queue_depth).
   std::size_t soundings_queue_depth_ = kDefaultSoundingsQueueDepth;
+  // Soundings drop/lag accounting (executor thread only) and the publish-side
+  // phase timings (thread-safe), reported by logIngestReport.
+  cube::IngestStats ingest_stats_;
+  cube::PhaseTimings phase_timings_;
+  rclcpp::TimerBase::SharedPtr ingest_report_timer_;
+  double ingest_report_interval_s_ = 30.0;
 
   // SonarInfo curve delivery state (#102). All touched only from the node's
   // single-threaded executor (configure + subscription callbacks).
@@ -1513,8 +1548,12 @@ private:
     if(!currentMapFromEarth(map_from_earth)) {
       return;
     }
+    const auto ca_start = std::chrono::steady_clock::now();
     publishCaGrid(map_from_earth);
+    phase_timings_.add("ca_grid", secondsSince(ca_start));
+    const auto tiles_start = std::chrono::steady_clock::now();
     publishDirtyTiles(map_from_earth);
+    phase_timings_.add("tiles", secondsSince(tiles_start));
   }
 
   // The frame the `grid` window is centred on: window_frame when set (a static
@@ -3135,6 +3174,89 @@ private:
     return PingTransform::kFound;
   }
 
+  static double secondsSince(std::chrono::steady_clock::time_point start)
+  {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  }
+
+  static std::int64_t systemNowNs()
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  }
+
+  /// A timer callback that also records how long it held the executor, under
+  /// @p phase in the periodic ingest report: every timer runs on the thread that
+  /// takes the soundings, so its time is time the soundings queue fills.
+  std::function<void()> timedCallback(const char * phase, void (CubeBathymetry::* fn)())
+  {
+    return [this, phase, fn]() {
+             const auto start = std::chrono::steady_clock::now();
+             (this->*fn)();
+             phase_timings_.add(phase, secondsSince(start));
+           };
+  }
+
+  /// The soundings subscription's callback: account for the message (receipt
+  /// time, publisher sequence number, stamp, age), then ingest it.
+  void soundingsCallback(
+    const sensor_msgs::msg::PointCloud2::UniquePtr & msg, const rclcpp::MessageInfo & info)
+  {
+    const auto start = std::chrono::steady_clock::now();
+    const bool active =
+      get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+    if (active && msg) {
+      const rmw_message_info_t & rmw_info = info.get_rmw_message_info();
+      cube::IngestSample sample;
+      sample.source = msg->header.frame_id;
+      sample.publisher.assign(
+        reinterpret_cast<const char *>(rmw_info.publisher_gid.data),
+        sizeof(rmw_info.publisher_gid.data));
+      sample.sequence = rmw_info.publication_sequence_number;
+      sample.stamp_s = rclcpp::Time(msg->header.stamp).seconds();
+      sample.now_s = now().seconds();
+      sample.received_ns = rmw_info.received_timestamp;
+      sample.callback_ns = systemNowNs();
+      ingest_stats_.record(sample);
+    }
+    pingCallback(msg);
+    if (active) {
+      ingest_stats_.recordCallbackDuration(secondsSince(start));
+    }
+  }
+
+  /// Periodic soundings drop/lag report (every ingest_report_interval while
+  /// ACTIVE). What the numbers mean:
+  ///  - "missing by publisher seq": EXACT count of clouds a publisher numbered
+  ///    that this subscription never took: lost on the wire, or overwritten in
+  ///    the best-effort KEEP_LAST queue while the executor was busy. Needs an
+  ///    rmw that fills publication_sequence_number (Fast DDS does; "n/a"
+  ///    otherwise). It cannot see clouds published before the first one taken.
+  ///  - "est. missing by stamp gaps": HEURISTIC, from header stamps against the
+  ///    source's median period; it also counts a sonar that paused.
+  ///  - queue wait: middleware receipt to callback entry, the backlog in time;
+  ///    "~N of depth D queued" is that times the arrival rate.
+  ///  - the longest gap between callbacks: a stalled executor, or no traffic.
+  /// WARN when anything was missing or the executor stalled, else INFO.
+  void logIngestReport()
+  {
+    const cube::IngestReport report = ingest_stats_.take(systemNowNs());
+    auto phases = phase_timings_.takeDurations();
+    auto counters = phase_timings_.takeCounters();
+    if (report.received == 0 && phases.empty() && counters.empty()) {
+      return;   // nothing arrived and nothing was published: nothing to say
+    }
+    const std::string line =
+      cube::formatIngestReport(report, soundings_queue_depth_, phases, counters);
+    if (report.sequence_missing() > 0 || report.stamp_estimated_missing() > 0 ||
+      report.stalls > 0)
+    {
+      RCLCPP_WARN(get_logger(), "%s", line.c_str());
+    } else {
+      RCLCPP_INFO(get_logger(), "%s", line.c_str());
+    }
+  }
+
   void pingCallback(const sensor_msgs::msg::PointCloud2::UniquePtr & msg)
   {
     if (get_current_state().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
@@ -3352,11 +3474,15 @@ private:
       rclcpp::Time(msg->header.stamp) - last_grid_publish_time_ >
       rclcpp::Duration::from_seconds(grid_publish_interval_s_))
     {
+      const auto publish_start = std::chrono::steady_clock::now();
       publishBounded();
+      phase_timings_.add("publish", secondsSince(publish_start));
       // Evict OUTSIDE publishBounded so RAM bounding runs even when a publish-time
       // TF miss makes publishBounded early-return (#70 review): eviction depends
       // only on the draft store, not on any transform.
+      const auto evict_start = std::chrono::steady_clock::now();
       evictColdTiles();
+      phase_timings_.add("evict", secondsSince(evict_start));
       last_grid_publish_time_ = msg->header.stamp;
     }
   }

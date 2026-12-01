@@ -110,6 +110,7 @@ check that line in a vessel's launch log.
 | Parameter | Type / default | When read | What it does |
 |---|---|---|---|
 | `soundings_queue_depth` | int, **`100`** (was SensorDataQoS's 5) | configure; `read_only`; outside `[1, 10000]` falls back to the default with a WARN | Depth of the `soundings` subscription queue (`KEEP_LAST`, **best effort**). Clouds that arrive while the node's executor is busy wait here; once it is full the oldest is overwritten, silently. 100 is 2 to 5 s of one 20 to 50 Hz sonar. The four-boat demo (~35 clouds/s into one node) sets 200, about 5.7 s. |
+| `ingest_report_interval` | double seconds, **`30.0`** | configure; falls back like the other intervals | Cadence of the drop/lag report below (a wall timer, while `active`). |
 
 The subscription stays best effort on purpose: `detections_to_pointcloud` publishes best
 effort (`SensorDataQoS`), and a reliable reader does not match a best-effort writer at all.
@@ -139,6 +140,26 @@ latest transform the cloud was, the buffer's length and the number dropped since
 started. At start-up this drops only the clouds stamped before the pose source's first
 sample. A chain of static transforms never extrapolates, so it is never dropped; a static
 sensor mount under a dynamic vessel pose is decided by the vessel pose.
+
+Every `ingest_report_interval` the node logs one `Soundings ingest over ...` line (WARN when
+anything was missing or the executor stalled, INFO otherwise; nothing when no cloud arrived
+and nothing was published):
+
+- **missing by publisher seq**: exact. The clouds a publisher numbered that this subscription
+  never took, lost on the wire or overwritten in the queue. It needs an rmw that fills
+  `publication_sequence_number` (Fast DDS does; otherwise `n/a`), and it cannot see clouds
+  published before the first one taken.
+- **est. missing by stamp gaps**: a heuristic. Header-stamp intervals longer than 1.8 times
+  the source's median period, and the clouds they imply. A sonar that paused looks the same.
+- **queue wait**: from middleware receipt to the callback, which is the backlog in time;
+  `~N of depth D queued` is the worst wait times the arrival rate.
+- **callback busy**, and the **longest gap between callbacks** with the count over 0.5 s (a
+  stalled executor, or simply no traffic: read it with the message count).
+- per source (`frame_id`): count, sequence and stamp gaps, the median period, the longest
+  interval, and the age (`now - header.stamp`, node clock).
+- after `||`, the publish side: each phase that ran on the executor (`publish`, `ca_grid`,
+  `tiles`, `evict`, and the `save`, `catalog`, `refresh_drain` and `disk_serve` timers) with
+  its count, mean and maximum.
 
 ## Starting a fresh sheet without restarting
 
