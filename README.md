@@ -222,7 +222,7 @@ back with the first cloud.
   inline, with `publish_thread` false): `ca_build_send` (project, fill, convert and send
   `grid`), `tiles_build_send` (the `~/tiles` GridMaps) and `worker_wait` (hand-off to start).
   Counters: `grid_jobs_merged` (a cycle folded into one still waiting) and
-  `grid_jobs_dropped` (a waiting cycle dropped by a deactivate or reset).
+  `grid_jobs_dropped` (a waiting cycle dropped by a reset).
   `callback busy` includes `publish` and `evict`, which run at the end of the soundings
   callback; with the worker the worker's phases do not add to it, inline they are part of
   `publish`.
@@ -242,9 +242,11 @@ it. The worker reads only the snapshots it was handed, which nothing else change
 needs no lock on the sheet; every ROS callback stays in the node's one default callback
 group on the `SingleThreadedExecutor`. At most one cycle waits for the worker: a newer one
 replaces its `grid` and adds its tiles (newest per tile), so the worker never falls behind
-and no tile's latest state is lost. A deactivate, a reset, a cleanup and a shutdown wait for
-the worker and drop a waiting cycle, so no grid of the old session or of an inactive node
-goes out after them.
+and no tile's latest state is lost. A deactivate waits until the worker has sent the
+running and the waiting cycle (the publishers are still active then), so the last cycle's
+`~/tiles` are not lost; a reset, a cleanup and a shutdown wait for the running cycle and drop
+the waiting one. Either way no grid of the old session or of an inactive node goes out after
+them.
 
 Measured on a demo-sized window (`test_publish_worker`, `PublishSplit.StepTimings` with
 `CUBE_PUBLISH_BENCH_CELLS=500000 CUBE_PUBLISH_BENCH_CELL=2`: 4 tiles, 836 k finite cells,

@@ -1049,6 +1049,37 @@ public:
   JobLatch latch_;
 };
 
+// Deactivate drains the worker: the running job finishes and the waiting one,
+// whose ~/tiles tiles were already marked as published, is built and sent
+// before the transition returns, while the publishers are still active.
+// Nothing is published after it.
+TEST_F(PublishInFlight, DeactivateSendsTheWaitingJobBeforeItReturns)
+{
+  startWithJobsInFlight();
+  std::size_t tiles_received = 0;
+  auto tiles_sub = helper_->create_subscription<grid_map_msgs::msg::GridMap>(
+    "/cube_bathymetry/tiles", rclcpp::QoS(100).best_effort(),
+    [&tiles_received](grid_map_msgs::msg::GridMap::ConstSharedPtr) {++tiles_received;});
+  spin(std::chrono::milliseconds(200));   // let the tiles subscription match
+  CubeBathymetryTestAccess::takeCounters(*node_);
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    EXPECT_EQ(node_->deactivate().id(), State::PRIMARY_STATE_INACTIVE);
+  }
+  EXPECT_GE(elapsedS(start), 0.25) << "deactivate did not wait for the running job";
+  EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+  const auto jobs = latch_.jobs();
+  ASSERT_EQ(jobs.size(), 2u) << "the waiting job was not run before deactivate returned";
+  EXPECT_TRUE(jobs[1].has_grid);
+  EXPECT_GT(jobs[1].tiles, 0u) << "the waiting job should carry ~/tiles tiles";
+  EXPECT_EQ(CubeBathymetryTestAccess::takeCounters(*node_).count("grid_jobs_dropped"), 0u);
+  deliver("sensor_b", kLonB, 51.2);   // INACTIVE: not ingested, nothing submitted
+  expectNothingAfter(2, 2);
+  EXPECT_EQ(grids_.size(), 2u) << "both jobs' grids should have been sent";
+  EXPECT_GE(tiles_received, jobs[1].tiles);
+}
+
 // Shutdown from ACTIVE goes through on_shutdown only (no on_deactivate): the
 // worker is stopped before the publishers are released. It waits for the
 // running job and drops the waiting one.

@@ -218,6 +218,47 @@ TEST(CoalescingWorker, QuiesceDropsTheWaitingJobAndWaitsForTheRunningOne)
   ASSERT_TRUE(waitFor([&]() {return runs.load() == 2;})) << "it still runs after a quiesce";
 }
 
+// drain runs the waiting job too, and returns only once both are done.
+TEST(CoalescingWorker, DrainRunsTheWaitingJobAndWaitsForBoth)
+{
+  std::mutex m;
+  std::vector<int> ran;
+  std::atomic<bool> started{false};
+  cube::CoalescingWorker<Job> worker(
+    [&](Job & j) {
+      started = true;
+      if (j.gate) {
+        j.gate->wait();
+      }
+      std::lock_guard<std::mutex> l(m);
+      ran.insert(ran.end(), j.ids.begin(), j.ids.end());
+    }, mergeJobs);
+  auto gate = std::make_shared<Gate>();
+  worker.submit(Job{{1}, gate});
+  ASSERT_TRUE(waitFor([&]() {return started.load();}));
+  worker.submit(Job{{2}, nullptr});
+
+  std::atomic<bool> drained{false};
+  std::thread t([&]() {
+      worker.drain();
+      drained = true;
+    });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_FALSE(drained.load()) << "drain returned while a job was still running";
+  gate->open();
+  t.join();
+  EXPECT_TRUE(worker.idle());
+  {
+    std::lock_guard<std::mutex> l(m);
+    EXPECT_EQ(ran, (std::vector<int>{1, 2})) << "the waiting job must run, not be dropped";
+  }
+  EXPECT_EQ(worker.dropped(), 0u);
+  worker.drain();   // idle: returns at once
+
+  worker.stop();
+  worker.drain();   // stopped: returns at once
+}
+
 TEST(CoalescingWorker, AThrowDoesNotEndTheThread)
 {
   std::atomic<int> runs{0};

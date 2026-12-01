@@ -99,6 +99,17 @@ public:
       return dropped;
     }
 
+  /// Block until nothing is waiting and nothing is running: the waiting job,
+  /// if any, runs first, so nothing is dropped. It waits for at most two jobs
+  /// (the running one and the waiting one) only if nothing submits meanwhile,
+  /// so call it from the one thread that submits. After stop() it returns
+  /// once the running job is done. Must not be called from inside Run.
+    void drain()
+    {
+      std::unique_lock < std::mutex > lock(mutex_);
+      idle_.wait(lock, [this]() {return (stopping_ || !waiting_) && !running_;});
+    }
+
   /// Quiesce, then end the thread. Idempotent.
     void stop()
     {

@@ -926,8 +926,14 @@ public:
   on_deactivate(const rclcpp_lifecycle::State & state)
   {
     // No grid may go out once the node is deactivated, and the worker must be
-    // idle before the base class deactivates the publishers it uses.
-    quiescePublishWorker();
+    // idle before the base class deactivates the publishers it uses. Drained,
+    // not quiesced: the waiting job carries ~/tiles tiles whose publish-dirty
+    // flag publishDirtyTiles has already cleared, so dropping it would lose
+    // their latest state until they change again. The publishers are still
+    // active here, and this (executor) thread is the only one that submits.
+    if (publish_worker_) {
+      publish_worker_->drain();
+    }
     // Stop disk writes while deactivated. Flush first so accumulation since the
     // last periodic save is not stranded across the deactivate.
     saveDirtyTiles();
@@ -1737,7 +1743,8 @@ private:
     }
   }
 
-  /// Drop a waiting job and wait for a running one (deactivate, reset).
+  /// Drop a waiting job and wait for a running one (reset: the waiting job
+  /// was built from the sheet being replaced).
   void quiescePublishWorker()
   {
     if (publish_worker_ && publish_worker_->quiesce()) {
