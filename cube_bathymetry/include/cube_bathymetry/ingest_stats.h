@@ -288,9 +288,16 @@ private:
     std::size_t stalls_ = 0;
   };
 
+/// The phases the grid publish worker times (publish_thread): `worker_wait`,
+/// `ca_build_send` and `tiles_build_send`. A job follows a cloud but can finish
+/// in the next window, so these alone do not make a window worth a line; pass
+/// them in ingestWindowIsIdle's @p timer_phases with the timers.
+  const std::set < std::string > & publishWorkerPhases();
+
 /// True when a window is not worth a line: no cloud was received (so none was
 /// dropped and no stall was seen), no counter moved, and every phase that ran
-/// is one of @p timer_phases (periodic timers that run on an idle node too).
+/// is one of @p timer_phases (periodic timers that run on an idle node too, and
+/// publishWorkerPhases()).
   bool ingestWindowIsIdle(
     const IngestReport & report, const std::map < std::string, DurationSummary > &phases,
     const std::map < std::string, std::size_t > &counters,

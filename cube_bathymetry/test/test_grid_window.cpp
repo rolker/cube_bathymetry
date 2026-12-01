@@ -33,20 +33,30 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <functional>
+#include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "grid_map_msgs/msg/grid_map.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rcutils/logging.h"
 #include "rmw/features.h"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
@@ -107,6 +117,43 @@ struct CubeBathymetryTestAccess
   static cube::IngestReport takeIngestReport(CubeBathymetry & n)
   {
     return n.ingest_stats_.take(CubeBathymetry::steadyNowNs());
+  }
+  static bool hasPublishWorker(const CubeBathymetry & n)
+  {
+    return static_cast<bool>(n.publish_worker_);
+  }
+  static bool publishWorkerIdle(const CubeBathymetry & n)
+  {
+    return !n.publish_worker_ || n.publish_worker_->idle();
+  }
+  static std::map<std::string, cube::DurationSummary> takePhases(CubeBathymetry & n)
+  {
+    return n.phase_timings_.takeDurations();
+  }
+  static bool reset(CubeBathymetry & n)
+  {
+    bool ok = false;
+    n.resetSession(ok);
+    return ok;
+  }
+  static std::map<std::string, std::size_t> takeCounters(CubeBathymetry & n)
+  {
+    return n.phase_timings_.takeCounters();
+  }
+  // Called at the start of every grid publish job, on the thread that runs it.
+  static void setPublishJobHook(CubeBathymetry & n, std::function<void(bool, std::size_t)> hook)
+  {
+    n.publish_job_test_hook_ = std::move(hook);
+  }
+  // A publish cycle outside pingCallback, whatever the lifecycle state.
+  static void publishBounded(CubeBathymetry & n)
+  {
+    n.publishBounded();
+  }
+  using GridPublishJob = CubeBathymetry::GridPublishJob;
+  static void mergeGridPublishJobs(GridPublishJob & waiting, GridPublishJob && newer)
+  {
+    CubeBathymetry::mergeGridPublishJobs(waiting, std::move(newer));
   }
 };
 
@@ -767,4 +814,617 @@ TEST_F(GridWindow, DroppedCloudsShowInTheIngestReport)
   EXPECT_TRUE(report.warrants_warning());
   EXPECT_EQ(droppedOld(), 1u);
   EXPECT_GT(residentTiles(), 0u);
+}
+
+namespace
+{
+
+// Bitwise equality of two GridMap messages (NaN == NaN).
+::testing::AssertionResult sameGridMessage(
+  const grid_map_msgs::msg::GridMap & a, const grid_map_msgs::msg::GridMap & b)
+{
+  if (a.header != b.header || a.info != b.info || a.layers != b.layers ||
+    a.data.size() != b.data.size())
+  {
+    return ::testing::AssertionFailure() << "header, geometry or layers differ";
+  }
+  for (std::size_t i = 0; i < a.data.size(); ++i) {
+    const auto & x = a.data[i].data;
+    const auto & y = b.data[i].data;
+    if (x.size() != y.size() ||
+      (!x.empty() && std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) != 0))
+    {
+      return ::testing::AssertionFailure() << "layer " << a.layers[i] << " differs";
+    }
+  }
+  return ::testing::AssertionSuccess();
+}
+
+}  // namespace
+
+// The publish split, end to end: the same clouds through a node with the worker
+// (the default) and one without (publish_thread false, the old single-threaded
+// path) put the same messages on `grid` and `~/tiles`, bit for bit.
+class PublishThread : public GridWindow
+{
+public:
+  struct Run
+  {
+    std::vector<grid_map_msgs::msg::GridMap::ConstSharedPtr> grids;
+    std::vector<grid_map_msgs::msg::GridMap::ConstSharedPtr> tiles;
+    std::map<std::string, cube::DurationSummary> phases;
+  };
+
+  Run runSequence(bool publish_thread)
+  {
+    grids_.clear();
+    Run run;
+    auto tiles_sub = helper_->create_subscription<grid_map_msgs::msg::GridMap>(
+      "/cube_bathymetry/tiles", rclcpp::QoS(100).best_effort(),
+      [&run](grid_map_msgs::msg::GridMap::ConstSharedPtr msg) {run.tiles.push_back(msg);});
+    publishFrames();
+    startNode({rclcpp::Parameter("publish_thread", publish_thread),
+        rclcpp::Parameter("grid_publish_interval", 0.5)});
+    EXPECT_EQ(CubeBathymetryTestAccess::hasPublishWorker(*node_), publish_thread);
+    double stamp = 50.0;
+    for (int i = 0; i < 6; ++i) {
+      ping("sensor_b", kLonB, stamp);
+      waitForWorkerIdle();
+      stamp += 0.6;
+      ping("sensor_a", kLonA, stamp);
+      waitForWorkerIdle();
+      stamp += 0.6;
+    }
+    spin(std::chrono::milliseconds(500));
+    run.grids = grids_;
+    run.phases = CubeBathymetryTestAccess::takePhases(*node_);
+    EXPECT_EQ(node_->deactivate().id(), State::PRIMARY_STATE_INACTIVE);
+    EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+    EXPECT_EQ(node_->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
+    exe_.remove_node(node_->get_node_base_interface());
+    node_.reset();
+    return run;
+  }
+
+  // ping() returns when the cycle's `grid` arrives, which can come from a job
+  // holding only the `grid` part while the cycle's ~/tiles part still waits. The
+  // next cycle's parts would then merge into it and send its tiles in another
+  // order than inline, so each cycle is let finish before the next cloud. Spins
+  // until the worker is idle or 5 s pass; at once without a worker.
+  void waitForWorkerIdle()
+  {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!CubeBathymetryTestAccess::publishWorkerIdle(*node_) &&
+      std::chrono::steady_clock::now() < end)
+    {
+      exe_.spin_some(std::chrono::milliseconds(10));
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_))
+      << "the publish worker did not finish the cycle";
+  }
+};
+
+TEST_F(PublishThread, WorkerAndInlinePublishSendTheSameMessages)
+{
+  const Run threaded = runSequence(true);
+  const Run inline_run = runSequence(false);
+  ASSERT_EQ(threaded.grids.size(), 12u) << "every cloud past the interval publishes";
+  ASSERT_EQ(threaded.grids.size(), inline_run.grids.size());
+  for (std::size_t i = 0; i < threaded.grids.size(); ++i) {
+    EXPECT_TRUE(sameGridMessage(*threaded.grids[i], *inline_run.grids[i])) << "grid " << i;
+  }
+  ASSERT_FALSE(threaded.tiles.empty());
+  ASSERT_EQ(threaded.tiles.size(), inline_run.tiles.size());
+  for (std::size_t i = 0; i < threaded.tiles.size(); ++i) {
+    EXPECT_TRUE(sameGridMessage(*threaded.tiles[i], *inline_run.tiles[i])) << "tile " << i;
+  }
+  // The worker's phases are timed in both modes (inline, they run on the
+  // executor), and the snapshot is what the soundings thread pays in both.
+  for (const Run * run : {&threaded, &inline_run}) {
+    EXPECT_EQ(run->phases.count("snapshot"), 1u);
+    EXPECT_EQ(run->phases.count("ca_build_send"), 1u);
+    EXPECT_EQ(run->phases.count("coverage_push"), 1u);
+  }
+  EXPECT_EQ(threaded.phases.count("handoff"), 1u);
+  EXPECT_EQ(threaded.phases.count("worker_wait"), 1u);
+  EXPECT_EQ(inline_run.phases.count("handoff"), 0u) << "no hand-off without a worker";
+}
+
+// publish_thread defaults to true and is read_only.
+TEST_F(PublishThread, DefaultsToTheWorkerAndIsReadOnly)
+{
+  publishFrames();
+  startNode({});
+  EXPECT_TRUE(node_->get_parameter("publish_thread").as_bool());
+  EXPECT_TRUE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("publish_thread", false)).successful);
+}
+
+// The split itself. Inline (publish_thread false) the job hook sees every
+// dispatch as it is made, so each cycle shows as its `grid` part (no ~/tiles
+// tiles) and then its ~/tiles part (no `grid`). A cycle dispatched as one job
+// after the coverage push would show as a single job carrying both.
+TEST_F(PublishThread, EachCycleDispatchesItsGridThenItsTiles)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("publish_thread", false),
+      rclcpp::Parameter("grid_publish_interval", 0.5)});
+  ASSERT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
+  std::vector<std::pair<bool, std::size_t>> jobs;
+  CubeBathymetryTestAccess::setPublishJobHook(*node_,
+    [&jobs](bool has_grid, std::size_t tiles) {jobs.emplace_back(has_grid, tiles);});
+  double stamp = 50.0;
+  for (int i = 0; i < 3; ++i) {
+    ping("sensor_b", kLonB, stamp);
+    stamp += 0.6;
+  }
+  CubeBathymetryTestAccess::setPublishJobHook(*node_, nullptr);
+  ASSERT_EQ(jobs.size(), 6u) << "each cycle should dispatch two parts";
+  for (std::size_t i = 0; i < jobs.size(); i += 2) {
+    EXPECT_TRUE(jobs[i].first) << "cycle " << i / 2 << ": the first part carries the grid";
+    EXPECT_EQ(jobs[i].second, 0u) << "cycle " << i / 2 << ": the grid part carries no tiles";
+    EXPECT_FALSE(jobs[i + 1].first) << "cycle " << i / 2 << ": the tiles part carries no grid";
+    EXPECT_GT(jobs[i + 1].second, 0u) << "cycle " << i / 2 << ": the tiles part is empty";
+  }
+}
+
+// The worker's merge on the real job type: a newer part's `grid` replaces the
+// waiting one's and a part without a `grid` keeps it; ~/tiles are the newest per
+// tile index and none is lost; the wait counts from the oldest cycle that set it.
+TEST(PublishJobMerge, NewestGridWinsAndTilesAreNewestPerIndex)
+{
+  using Job = CubeBathymetryTestAccess::GridPublishJob;
+  const gggs::Level level{gggs::Level::fromCellSize(1.0f)};
+  const gggs::GridIndex a = level.gridIndex(43.07, -70.76);
+  const gggs::GridIndex b = level.gridIndex(43.20, -70.76);
+  const gggs::GridIndex c = level.gridIndex(43.30, -70.76);
+  const auto snapshot = [](const gggs::GridIndex & index) {
+      auto s = std::make_shared<cube::TileValuesSnapshot>();
+      s->index = index;
+      return std::shared_ptr<const cube::TileValuesSnapshot>(s);
+    };
+  const auto t0 = std::chrono::steady_clock::now();
+
+  Job waiting;   // cycle 1's `grid` part, still waiting
+  waiting.has_ca = true;
+  waiting.ca_tiles = {snapshot(a)};
+  waiting.ca_stamp_ns = 1;
+  waiting.submitted = t0;
+
+  Job tiles1;    // cycle 1's ~/tiles part: no grid, no wait start of its own
+  tiles1.tiles[a] = Job::Tile{snapshot(a), Eigen::Isometry3d::Identity(), 1};
+  tiles1.tiles[b] = Job::Tile{snapshot(b), Eigen::Isometry3d::Identity(), 1};
+  CubeBathymetryTestAccess::mergeGridPublishJobs(waiting, std::move(tiles1));
+  EXPECT_TRUE(waiting.has_ca) << "a part without a grid dropped the waiting grid";
+  EXPECT_EQ(waiting.ca_stamp_ns, 1);
+  EXPECT_EQ(waiting.tiles.size(), 2u);
+  EXPECT_EQ(waiting.submitted, t0);
+
+  Job grid2;     // cycle 2's `grid` part
+  grid2.has_ca = true;
+  const auto window2 = snapshot(c);
+  grid2.ca_tiles = {window2};
+  grid2.ca_stamp_ns = 2;
+  grid2.ca_radius_m = 250.0;
+  grid2.submitted = t0 + std::chrono::seconds(1);
+  CubeBathymetryTestAccess::mergeGridPublishJobs(waiting, std::move(grid2));
+  EXPECT_EQ(waiting.ca_stamp_ns, 2) << "the newest grid wins";
+  ASSERT_EQ(waiting.ca_tiles.size(), 1u);
+  EXPECT_EQ(waiting.ca_tiles[0], window2);
+  EXPECT_EQ(waiting.ca_radius_m, 250.0);
+  EXPECT_EQ(waiting.submitted, t0) << "the wait counts from the older cycle";
+
+  Job tiles2;    // cycle 2's ~/tiles part: b changed again, c is new
+  const auto b2 = snapshot(b);
+  tiles2.tiles[b] = Job::Tile{b2, Eigen::Isometry3d::Identity(), 2};
+  tiles2.tiles[c] = Job::Tile{snapshot(c), Eigen::Isometry3d::Identity(), 2};
+  CubeBathymetryTestAccess::mergeGridPublishJobs(waiting, std::move(tiles2));
+  EXPECT_EQ(waiting.ca_stamp_ns, 2);
+  ASSERT_EQ(waiting.tiles.size(), 3u) << "a tile of the older cycle was lost";
+  EXPECT_EQ(waiting.tiles.at(a).stamp_ns, 1);
+  EXPECT_EQ(waiting.tiles.at(b).stamp_ns, 2) << "the newest state per index wins";
+  EXPECT_EQ(waiting.tiles.at(b).snapshot, b2);
+  EXPECT_EQ(waiting.tiles.at(c).stamp_ns, 2);
+
+  // A waiting ~/tiles part (its `grid` part already ran) carries no wait start:
+  // the next cycle's `grid` part brings its own.
+  Job tiles_only;
+  tiles_only.tiles[a] = Job::Tile{snapshot(a), Eigen::Isometry3d::Identity(), 3};
+  Job grid3;
+  grid3.has_ca = true;
+  grid3.submitted = t0 + std::chrono::seconds(2);
+  CubeBathymetryTestAccess::mergeGridPublishJobs(tiles_only, std::move(grid3));
+  EXPECT_TRUE(tiles_only.has_ca);
+  EXPECT_EQ(tiles_only.submitted, t0 + std::chrono::seconds(2));
+  EXPECT_EQ(tiles_only.tiles.size(), 1u);
+}
+
+namespace
+{
+
+// Holds every grid publish job at its start until opened, and records the jobs
+// that started: whether each carried a `grid`, and how many ~/tiles tiles.
+class JobLatch
+{
+public:
+  struct Job
+  {
+    bool has_grid;
+    std::size_t tiles;
+  };
+
+  void enter(bool has_grid, std::size_t tiles)
+  {
+    std::unique_lock<std::mutex> l(m_);
+    jobs_.push_back({has_grid, tiles});
+    cv_.notify_all();
+    cv_.wait(l, [this]() {return open_;});
+  }
+  void open()
+  {
+    std::lock_guard<std::mutex> l(m_);
+    open_ = true;
+    cv_.notify_all();
+  }
+  void close()
+  {
+    std::lock_guard<std::mutex> l(m_);
+    open_ = false;
+  }
+  bool waitForJobs(std::size_t n, std::chrono::milliseconds limit = std::chrono::seconds(5))
+  {
+    std::unique_lock<std::mutex> l(m_);
+    return cv_.wait_for(l, limit, [this, n]() {return jobs_.size() >= n;});
+  }
+  std::vector<Job> jobs()
+  {
+    std::lock_guard<std::mutex> l(m_);
+    return jobs_;
+  }
+
+private:
+  std::mutex m_;
+  std::condition_variable cv_;
+  bool open_ = false;
+  std::vector<Job> jobs_;
+};
+
+// Opens a latch from another thread after a delay, while the test thread is
+// blocked in a transition; joined on scope exit. Take the time the transition
+// took inside the scope: after it, the join has waited out the delay anyway.
+class OpenLater
+{
+public:
+  OpenLater(JobLatch & latch, std::chrono::milliseconds delay)
+  : thread_([&latch, delay]() {
+        std::this_thread::sleep_for(delay);
+        latch.open();
+      }) {}
+  ~OpenLater() {thread_.join();}
+
+private:
+  std::thread thread_;
+};
+
+constexpr auto kHold = std::chrono::milliseconds(300);
+
+double elapsedS(std::chrono::steady_clock::time_point t0)
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+}  // namespace
+
+// The lifecycle exits with a grid job in flight: one job RUNNING (held at its
+// start by a latch that another thread opens after kHold) and a second WAITING,
+// with publish_thread set explicitly. Each exit must wait for the running job
+// and leave nothing to run or publish after it returns.
+class PublishInFlight : public PublishThread
+{
+public:
+  void TearDown() override
+  {
+    latch_.open();   // never leave the worker held
+    PublishThread::TearDown();
+  }
+
+  // Start the node with the worker and the latch, then put job 1 running and
+  // job 2 waiting.
+  void startWithJobsInFlight()
+  {
+    publishFrames();
+    startNode({rclcpp::Parameter("publish_thread", true),
+        rclcpp::Parameter("grid_publish_interval", 0.5)});
+    ASSERT_TRUE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
+    CubeBathymetryTestAccess::setPublishJobHook(*node_,
+      [this](bool has_grid, std::size_t tiles) {latch_.enter(has_grid, tiles);});
+    deliver("sensor_b", kLonB, 50.0);
+    ASSERT_TRUE(latch_.waitForJobs(1)) << "job 1 never started";
+    deliver("sensor_b", kLonB, 50.6);
+    ASSERT_FALSE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+    ASSERT_EQ(latch_.jobs().size(), 1u) << "job 2 must be waiting, not running";
+    ASSERT_TRUE(latch_.jobs()[0].has_grid);
+  }
+
+  // After an exit has returned: no job starts later, and no further grid arrives.
+  void expectNothingAfter(std::size_t jobs, std::size_t grids)
+  {
+    spin(std::chrono::milliseconds(500));
+    EXPECT_EQ(latch_.jobs().size(), jobs) << "a job ran after the transition returned";
+    EXPECT_LE(grids_.size(), grids);
+    const auto settled = grids_.size();
+    spin(std::chrono::milliseconds(300));
+    EXPECT_EQ(grids_.size(), settled) << "a grid arrived after the transition returned";
+  }
+
+  JobLatch latch_;
+};
+
+// Deactivate drains the worker: the running job finishes and the waiting one,
+// whose ~/tiles tiles were already marked as published, is built and sent
+// before the transition returns, while the publishers are still active.
+// Nothing is published after it.
+TEST_F(PublishInFlight, DeactivateSendsTheWaitingJobBeforeItReturns)
+{
+  startWithJobsInFlight();
+  std::size_t tiles_received = 0;
+  auto tiles_sub = helper_->create_subscription<grid_map_msgs::msg::GridMap>(
+    "/cube_bathymetry/tiles", rclcpp::QoS(100).best_effort(),
+    [&tiles_received](grid_map_msgs::msg::GridMap::ConstSharedPtr) {++tiles_received;});
+  spin(std::chrono::milliseconds(200));   // let the tiles subscription match
+  CubeBathymetryTestAccess::takeCounters(*node_);
+  double waited_s = 0.0;
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    EXPECT_EQ(node_->deactivate().id(), State::PRIMARY_STATE_INACTIVE);
+    waited_s = elapsedS(start);
+  }
+  EXPECT_GE(waited_s, 0.25) << "deactivate did not wait for the running job";
+  EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+  const auto jobs = latch_.jobs();
+  ASSERT_EQ(jobs.size(), 2u) << "the waiting job was not run before deactivate returned";
+  EXPECT_TRUE(jobs[1].has_grid);
+  EXPECT_GT(jobs[1].tiles, 0u) << "the waiting job should carry ~/tiles tiles";
+  EXPECT_EQ(CubeBathymetryTestAccess::takeCounters(*node_).count("grid_jobs_dropped"), 0u);
+  deliver("sensor_b", kLonB, 51.2);   // INACTIVE: not ingested, nothing submitted
+  expectNothingAfter(2, 2);
+  EXPECT_EQ(grids_.size(), 2u) << "both jobs' grids should have been sent";
+  EXPECT_GE(tiles_received, jobs[1].tiles);
+}
+
+// Shutdown from ACTIVE goes through on_shutdown only (no on_deactivate): the
+// worker is stopped before the publishers are released. It waits for the
+// running job and drops the waiting one.
+TEST_F(PublishInFlight, ShutdownFromActiveJoinsTheRunningJobAndDropsTheWaitingOne)
+{
+  startWithJobsInFlight();
+  double waited_s = 0.0;
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    EXPECT_EQ(node_->shutdown().id(), State::PRIMARY_STATE_FINALIZED);
+    waited_s = elapsedS(start);
+  }
+  EXPECT_GE(waited_s, 0.25) << "shutdown did not wait for the running job";
+  EXPECT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
+  EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran";
+  expectNothingAfter(1, 1);
+}
+
+// Cleanup (from INACTIVE) with jobs in flight. The node never submits while
+// INACTIVE (pingCallback is gated on ACTIVE and deactivate drains the worker),
+// so the jobs are injected: the test checks that releaseConfiguredEntities
+// joins the worker before it releases the publishers the jobs hold.
+TEST_F(PublishInFlight, CleanupJoinsTheRunningJobAndDropsTheWaitingOne)
+{
+  startWithJobsInFlight();
+  latch_.open();
+  ASSERT_EQ(node_->deactivate().id(), State::PRIMARY_STATE_INACTIVE);
+  const auto before = latch_.jobs().size();
+  latch_.close();
+  CubeBathymetryTestAccess::publishBounded(*node_);
+  ASSERT_TRUE(latch_.waitForJobs(before + 1));
+  CubeBathymetryTestAccess::publishBounded(*node_);
+  ASSERT_FALSE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+  double waited_s = 0.0;
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    EXPECT_EQ(node_->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
+    waited_s = elapsedS(start);
+  }
+  EXPECT_GE(waited_s, 0.25) << "cleanup did not wait for the running job";
+  EXPECT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
+  EXPECT_EQ(latch_.jobs().size(), before + 1) << "the waiting job ran";
+}
+
+// ~/reset waits for the running job and drops the waiting one, which was built
+// from the old sheet: nothing of the old session is published after it.
+TEST_F(PublishInFlight, ResetJoinsTheRunningJobAndDropsTheWaitingOne)
+{
+  startWithJobsInFlight();
+  CubeBathymetryTestAccess::takeCounters(*node_);
+  double waited_s = 0.0;
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    EXPECT_TRUE(CubeBathymetryTestAccess::reset(*node_));
+    waited_s = elapsedS(start);
+  }
+  EXPECT_GE(waited_s, 0.25) << "the reset did not wait for the running job";
+  EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+  EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran";
+  EXPECT_EQ(CubeBathymetryTestAccess::takeCounters(*node_)["grid_jobs_dropped"], 1u);
+  expectNothingAfter(1, 1);
+}
+
+// Destroying an ACTIVE node: ~CubeBathymetry stops the worker before any member
+// the job runner uses is destroyed.
+TEST_F(PublishInFlight, DestructionJoinsTheRunningJobAndDropsTheWaitingOne)
+{
+  startWithJobsInFlight();
+  exe_.remove_node(node_->get_node_base_interface());
+  double waited_s = 0.0;
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    node_.reset();
+    waited_s = elapsedS(start);
+  }
+  EXPECT_GE(waited_s, 0.25) << "destruction did not wait for the running job";
+  EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran";
+  expectNothingAfter(1, 1);
+}
+
+// SIGINT/SIGTERM shut the context down and spin() returns with no transition.
+// spinUntilStopped then stops the worker before it returns: it waits for the
+// running job and drops the waiting one, so nothing runs on until the node's
+// destructor, after main's rclcpp::shutdown(). The node has a context of its
+// own here, so shutting it down leaves the suite's context alone, and its
+// frames go straight into its tf buffer.
+TEST_F(PublishInFlight, StopBySignalEndsTheWorkerBeforeSpinUntilStoppedReturns)
+{
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  rclcpp::NodeOptions options;
+  options.context(context);
+  options.parameter_overrides({
+    rclcpp::Parameter("map_frame", std::string("demo_map")),
+    rclcpp::Parameter("cell_size", 1.0),
+    rclcpp::Parameter("publish_thread", true),
+    rclcpp::Parameter("grid_publish_interval", 0.5)});
+  auto node = std::make_shared<CubeBathymetry>(options);
+  // Declared after node, so destroyed before it: an ASSERT that returns while
+  // job 1 is held opens the latch before ~CubeBathymetry joins the worker,
+  // instead of hanging there (TearDown would open it only afterwards).
+  struct OpenOnExit
+  {
+    JobLatch & latch;
+    ~OpenOnExit() {latch.open();}
+  } open_on_exit{latch_};
+  ASSERT_EQ(node->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  for (const auto & f : {frameAt("sensor_b", kLat, kLonB), frameAt("base_link", kLat, kLonB),
+      frameAt("demo_map", kLat, kLonA)})
+  {
+    CubeBathymetryTestAccess::addTransform(*node, f, true);
+  }
+  CubeBathymetryTestAccess::setPublishJobHook(*node,
+    [this](bool has_grid, std::size_t tiles) {latch_.enter(has_grid, tiles);});
+  auto cloud = patchCloud("sensor_b", kLat, kLonB, 50.0);
+  CubeBathymetryTestAccess::deliverPing(*node, cloud);
+  ASSERT_TRUE(latch_.waitForJobs(1)) << "job 1 never started";
+  cloud = patchCloud("sensor_b", kLat, kLonB, 50.6);
+  CubeBathymetryTestAccess::deliverPing(*node, cloud);
+  ASSERT_FALSE(CubeBathymetryTestAccess::publishWorkerIdle(*node));
+
+  rclcpp::ExecutorOptions executor_options;
+  executor_options.context = context;
+  rclcpp::executors::SingleThreadedExecutor executor(executor_options);
+  std::atomic<bool> returned{false};
+  std::thread spinner([&]() {
+      spinUntilStopped(node, executor);
+      returned = true;
+    });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  double waited_s = 0.0;
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    context->shutdown("test: as SIGINT does");
+    spinner.join();
+    waited_s = elapsedS(start);
+  }
+  EXPECT_TRUE(returned.load());
+  EXPECT_GE(waited_s, 0.25) << "spinUntilStopped did not wait for the running job";
+  EXPECT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran after spinUntilStopped returned";
+  node.reset();
+  EXPECT_EQ(latch_.jobs().size(), 1u);
+}
+
+namespace
+{
+
+// Log lines captured through the rcutils output handler (the report test).
+std::mutex & capturedMutex()
+{
+  static std::mutex m;
+  return m;
+}
+std::vector<std::string> & captured()
+{
+  static std::vector<std::string> lines;
+  return lines;
+}
+
+void captureHandler(
+  const rcutils_log_location_t *, int, const char *, rcutils_time_point_value_t,
+  const char * format, va_list * args)
+{
+  char buf[8192];
+  va_list copy;
+  va_copy(copy, *args);
+  std::vsnprintf(buf, sizeof(buf), format, copy);
+  va_end(copy);
+  std::lock_guard<std::mutex> l(capturedMutex());
+  captured().emplace_back(buf);
+}
+
+}  // namespace
+
+// The periodic report: with clouds arriving on `soundings`, the timer logs the
+// "Soundings ingest over" line naming the source and the publish phases.
+TEST_F(GridWindow, TheIngestReportIsLogged)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("grid_publish_interval", 0.5),
+      rclcpp::Parameter("ingest_report_interval", 0.5)});
+  auto pub = helper_->create_publisher<sensor_msgs::msg::PointCloud2>(
+    "/soundings", rclcpp::SensorDataQoS());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (pub->get_subscription_count() == 0 && std::chrono::steady_clock::now() < deadline) {
+    spin(std::chrono::milliseconds(20));
+  }
+  ASSERT_GT(pub->get_subscription_count(), 0u);
+  const auto previous = rcutils_logging_get_output_handler();
+  rcutils_logging_set_output_handler(captureHandler);
+  const double t0 = helper_->now().seconds();
+  for (int i = 0; i < 30; ++i) {
+    // Current stamps, so the age in the line is the real one.
+    auto cloud = patchCloud("sensor_b", kLat, kLonB, t0 + 0.05 * i);
+    pub->publish(std::move(cloud));
+    spin(std::chrono::milliseconds(50));
+  }
+  spin(std::chrono::milliseconds(700));
+  rcutils_logging_set_output_handler(previous);
+  // The soundings-thread phases and the worker's can land in different windows,
+  // so they are looked for across all the lines, not in one.
+  std::string report;
+  bool saw_snapshot = false;
+  bool saw_worker = false;
+  {
+    std::lock_guard<std::mutex> l(capturedMutex());
+    for (const auto & line : captured()) {
+      if (line.find("Soundings ingest over") == std::string::npos) {
+        continue;
+      }
+      saw_snapshot = saw_snapshot || line.find(" snapshot ") != std::string::npos;
+      saw_worker = saw_worker || line.find(" ca_build_send ") != std::string::npos;
+      if (line.find("sensor_b:") != std::string::npos &&
+        line.find("|| publish:") != std::string::npos)
+      {
+        report = line;
+      }
+    }
+  }
+  ASSERT_FALSE(report.empty()) << "no ingest report with publish phases was logged";
+  RecordProperty("report", report);
+  std::cout << report << std::endl;
+  EXPECT_NE(report.find("missing by publisher seq 0"), std::string::npos) << report;
+  EXPECT_TRUE(saw_snapshot) << "no report named the snapshot phase";
+  EXPECT_TRUE(saw_worker) << "no report named the worker's ca_build_send phase";
 }
