@@ -784,6 +784,33 @@ TEST(IngestStats, ClearForgetsTheCursors)
   EXPECT_EQ(sourceIn(report, "a").stamp_gaps, 0u);
 }
 
+// On activation the node calls clear() then take(now) to start the first window
+// then: that take() returns an empty report, and a cloud that comes just before the
+// first tick is measured over the whole window, not over milliseconds.
+TEST(IngestStats, TakeAfterClearSeedsTheWindow)
+{
+  cube::IngestStats stats;
+  stats.record(sample("a", 0.0));
+  stats.recordDropped("a", cube::IngestDropReason::kNoTransform);
+  stats.recordCallbackDuration(0.2);
+  stats.clear();
+  const auto seed = stats.take(kT0 + 10 * kSecond);
+  EXPECT_EQ(seed.received, 0u) << "nothing to print or lose after clear()";
+  EXPECT_TRUE(seed.sources.empty());
+  EXPECT_EQ(seed.callback_busy.count, 0u);
+  EXPECT_DOUBLE_EQ(seed.window_s, 0.0);
+
+  auto s = sample("a", 19.99);
+  atCallback(s, kT0 + 19990 * 1000000LL);
+  stats.record(s);
+  stats.recordCallbackDuration(0.005);
+  const auto first = stats.take(kT0 + 20 * kSecond);
+  EXPECT_NEAR(first.window_s, 10.0, 1e-9) << "from activation, not from the first cloud";
+  const std::string line = cube::formatIngestReport(first, 100, {}, {});
+  EXPECT_NE(line.find("1 msgs (0.1/s)"), std::string::npos) << line;
+  EXPECT_NE(line.find("callback busy 0%"), std::string::npos) << line;
+}
+
 TEST(IngestStats, CallbackBusyIsSummed)
 {
   cube::IngestStats stats;

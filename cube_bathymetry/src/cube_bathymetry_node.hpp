@@ -863,8 +863,12 @@ public:
     }
     // Soundings drop/lag report. A new window starts here: the cursors of an
     // earlier activation would count the inactive time as a gap, and messages
-    // taken (and discarded) while inactive as missing.
+    // taken (and discarded) while inactive as missing. The take() after clear()
+    // starts the first window now, not at the first cloud (which would make a
+    // window of milliseconds when that cloud comes just before the first
+    // tick); what it returns is empty after clear() and is discarded.
     ingest_stats_.clear();
+    ingest_stats_.take(steadyNowNs());
     phase_timings_.takeDurations();
     phase_timings_.takeCounters();
     if (!ingest_report_timer_) {
