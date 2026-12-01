@@ -146,8 +146,9 @@ clouds were missing by publisher sequence, dropped by the node, or estimated mis
 gaps on a source without sequence numbers; INFO otherwise, also when the executor stalled
 and nothing was lost: stalls are counted in the line). No
 line is printed for a window in which no cloud arrived and only the periodic timers ran
-(`save`, `catalog`, `refresh_drain`, `disk_serve`): an idle node is silent, and the line comes
-back with the first cloud.
+(`save`, `catalog`, `refresh_drain`, `disk_serve`), or the tail of a grid job on the publish
+worker (`worker_wait`, `ca_build_send`, `tiles_build_send`, which can finish just after the
+window's last cloud): an idle node is silent, and the line comes back with the first cloud.
 
 - **missing by publisher seq**: exact. The clouds a publisher numbered that this subscription
   never took, lost on the wire or overwritten in the queue. It needs an rmw that fills

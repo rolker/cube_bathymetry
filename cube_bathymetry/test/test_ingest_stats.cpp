@@ -956,6 +956,36 @@ TEST(IngestStats, IdleWindowIsOnlyTimers)
   EXPECT_TRUE(cube::ingestWindowIsIdle(quiet, phases, no_counters, timers));
 }
 
+// A grid job that finishes on the publish worker after its window's last cloud
+// lands in the next window alone: with the worker's phases passed as quiet, that
+// window is idle too, so the node does not print a line with no clouds.
+TEST(IngestStats, ALateWorkerPhaseAloneIsIdle)
+{
+  std::set<std::string> quiet = {"save", "catalog", "refresh_drain", "disk_serve"};
+  quiet.insert(cube::publishWorkerPhases().begin(), cube::publishWorkerPhases().end());
+  EXPECT_EQ(cube::publishWorkerPhases(),
+    (std::set<std::string>{"worker_wait", "ca_build_send", "tiles_build_send"}));
+  std::map<std::string, cube::DurationSummary> phases;
+  phases["catalog"].add(0.001);
+  phases["ca_build_send"].add(0.04);
+  phases["tiles_build_send"].add(0.02);
+  phases["worker_wait"].add(0.001);
+  const std::map<std::string, std::size_t> no_counters;
+
+  cube::IngestStats stats;
+  const auto empty = stats.take(kT0 + 30 * kSecond);
+  EXPECT_TRUE(cube::ingestWindowIsIdle(empty, phases, no_counters, quiet));
+  // A dropped waiting job (a reset) is still worth a line.
+  EXPECT_FALSE(cube::ingestWindowIsIdle(empty, phases, {{"grid_jobs_dropped", 1}}, quiet));
+  // So is a publish cycle on the soundings thread, and any cloud.
+  auto with_publish = phases;
+  with_publish["publish"].add(0.3);
+  EXPECT_FALSE(cube::ingestWindowIsIdle(empty, with_publish, no_counters, quiet));
+  stats.record(sample("a", 1.0));
+  EXPECT_FALSE(cube::ingestWindowIsIdle(
+      stats.take(kT0 + 60 * kSecond), phases, no_counters, quiet));
+}
+
 // Cost of record() on the ping path, not asserted: 4 sources at 10 Hz each, every
 // source's 64-interval period window already full, numbered, with a receipt time.
 // The upper quartile is taken on every call (a copy and nth_element over 64

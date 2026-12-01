@@ -3509,7 +3509,8 @@ private:
 
   /// Periodic soundings drop/lag report (every ingest_report_interval while
   /// ACTIVE). No line when no cloud arrived in the window and only the timers
-  /// of timer_phases_ ran (cube::ingestWindowIsIdle). What the numbers mean:
+  /// of timer_phases_ and the publish worker's phases ran
+  /// (cube::ingestWindowIsIdle). What the numbers mean:
   ///  - "missing by publisher seq": EXACT count of clouds a publisher numbered
   ///    that this subscription never took: lost on the wire, or overwritten in
   ///    the best-effort KEEP_LAST queue while the executor was busy. Needs an
@@ -3538,9 +3539,14 @@ private:
     const cube::IngestReport report = ingest_stats_.take(steadyNowNs());
     auto phases = phase_timings_.takeDurations();
     auto counters = phase_timings_.takeCounters();
-    if (cube::ingestWindowIsIdle(report, phases, counters, timer_phases_)) {
-      // No cloud arrived and only the periodic timers ran: an idle node is
-      // silent. Their timings for this window are dropped with it.
+    // The worker's phases (publish_thread) follow a cloud of this window or
+    // the last; alone they are no traffic either.
+    std::set<std::string> quiet_phases = timer_phases_;
+    quiet_phases.insert(cube::publishWorkerPhases().begin(), cube::publishWorkerPhases().end());
+    if (cube::ingestWindowIsIdle(report, phases, counters, quiet_phases)) {
+      // No cloud arrived and only the periodic timers (or the tail of a grid
+      // job) ran: an idle node is silent. Their timings for this window are
+      // dropped with it.
       return;
     }
     const std::string line =

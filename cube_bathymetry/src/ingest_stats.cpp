@@ -354,6 +354,12 @@ void IngestStats::clear()
   stalls_ = 0;
 }
 
+const std::set<std::string> & publishWorkerPhases()
+{
+  static const std::set<std::string> phases = {"worker_wait", "ca_build_send", "tiles_build_send"};
+  return phases;
+}
+
 bool ingestWindowIsIdle(
   const IngestReport & report, const std::map<std::string, DurationSummary> & phases,
   const std::map<std::string, std::size_t> & counters,
