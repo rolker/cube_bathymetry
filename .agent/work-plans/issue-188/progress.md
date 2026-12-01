@@ -963,3 +963,53 @@ Part 3, pull request #192. CI's Jazzy job passed on the pushed head (56 of 56 te
 **Plan**: `.agent/work-plans/issue-188/plan.md` at `21dd3aa`
 
 Parts 4 and 5 (coverage_assessment): merge f874ba2 then ff47b98 by hash, one package.xml conflict (drop the duplicate lifecycle_msgs test_depend, keep rosgraph_msgs). Part 4 lists the reset-gate questions (stamp-based gate, scorer-only reset ignores an idle CUBE, clock domain, future and zero stamps); part 5 states the old and new drying rules with options A (take it, recommended), B (parameter, old default), C (leave out). coverage_assessment builds on Rolling here in 28 s (no Nav2 dependency).
+
+## Plan Review
+**Status**: complete
+**When**: 2026-12-01 15:39 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: ready
+
+**Issue**: #188 — Field import: cube_bathymetry (2026-10-23), grid window, soundings queue, ingest report, publish thread, coverage reset gate and drying rule
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `21dd3aa` (parts 4 and 5)
+**Branch**: `feature/issue-188`
+**Serves**: The project's goal of a trustworthy coverage figure for an operator; no design document beyond `coverage_assessment/README.md` (checked: none is kept for this package).
+
+### Evaluation
+
+| Dimension | Verdict | Notes |
+|---|---|---|
+| Scope | Good | Four field commits in one package; 10 files change (`git merge-tree` against `ff47b98`: +616 -51). One or two pull requests both work. |
+| Issue alignment | Good | Parts 4 and 5 of #188 as listed; parts 1 to 3 merged (#190 to #192). |
+| File targeting | Good | Verified: `git merge-tree --write-tree HEAD f874ba2` and `... ff47b98` both conflict only in `coverage_assessment/package.xml`; the diff against HEAD is exactly the 10 listed files. The `rosgraph_msgs` `find_package` (CMakeLists line 128) sits inside `if(BUILD_TESTING)` (line 97). |
+| Consequences | Needs work | The part 4 risk the plan puts to the owner rests on a misreading of when the CUBE publishes (finding 1); the part 5 effect on `area_meeting_standard` is stated wrong (finding 2); the interface decision being reversed is not named (finding 3). |
+| Principle alignment | Good | Merge by hash; tests come with the field commits; missing cases listed for follow-up commits. The S-44 6.1.0 3.2.2 citation is still unchecked (the plan says so). |
+| ADR compliance | Good | ADR-0013 only. |
+| ROS conventions | Good | Scorer subscribes to `grid` with `rclcpp::QoS(10)` (reliable, volatile, `coverage_assessment_node.hpp:566-567`); the CUBE publishes `grid` with depth 10 volatile (`cube_bathymetry_node.hpp:565`). No transient-local grid, so a late-joining scorer cannot receive an old grid (and starts with no gate anyway). |
+
+### Findings
+
+1. **[Consequences] (major) Part 4, item 1: the "scorer-only reset ignores an idle CUBE" risk is mostly not there; reframe it before the owner is asked.** The CUBE calls `publishBounded()` only from its soundings callback (`cube_bathymetry_node.hpp:3810-3815`), after `geo_map_sheet_->addSoundings(soundings, timestamp)` (line 3804), and `addSoundings` sets `last_update_time_` to that ping's `header.stamp` whenever the ping changed a tile (`geo_map_sheet.cpp:133-136`; `sheetStampNs()` at line 1596 returns it, a header stamp stored in a `steady_clock` type, despite its "steady-clock ns" comment). So an idle CUBE (boat stopped, sonar off) publishes no `grid` at all: after a scorer-only reset `area_covered` reads 0 until the next ping with or without the gate, which is what the reset is for. The first ping stamped after the reset that changes a tile yields a grid stamped with that ping, which passes and clears the gate. The gate drops fresh data only when: (a) pings arrive but change no tile (all soundings rejected or outside admission): the grid carries the old stamp and is ignored; (b) a ping is stamped before the reset but ingested after it (soundings queue latency): one or two grids, made good by the next; (c) the source's clock is behind the scorer's (host skew: delay equal to the skew; a bag replayed without `use_sim_time`: ignored until the stamps pass the reset, WARN after 60 s). Also: the scorer consumes `grid`, the vessel-centred CA window (`ca_window_radius_m`), not `~/tiles`, so after a scorer-only reset only the window's cells come back, whatever the gate; coverage outside it is gone until revisited. Resolution: no code change; rewrite item 1 and the owner question with this reading; retarget the planned test to (a) (scorer-only reset, then an old-stamped grid is ignored and a grid stamped after the reset clears the gate), and add one README sentence: a scorer-only reset restarts the score from the CUBE's current window, not from the CUBE's whole sheet.
+2. **[Consequences] (minor) Part 5: the stated effect on `area_meeting_standard` is wrong.** The plan says dried cells were judged "at a negative depth, where sqrt(a^2+(b*d)^2) was larger than a, so it can also fall for a marginal cell". Under the old rule a cell with depth < 0 neither covered nor competed (`coverage_assessor.cpp` before `fef36ef`: `continue` before the standard test), so it was never judged. Under the new rule a per-source `area_meeting_standard` can only rise. The union figure can fall in one case: a cell where a dried source with the smaller uncertainty now beats a submerged one and is judged at `a`, failing where the submerged source met `allowed(d)`. Also restate the old rule exactly: covered iff depth finite and >= 0; only such sources competed; the standard was judged at that (non-negative) depth. Correct the plan text and the pull request description; the implementer confirms that the field's dried/submerged tie test (or a new one) covers the union falling.
+3. **[Consequences] (minor) Part 5 reverses a recorded interface decision; name it.** The "above the surface is not covered" rule came from unh_marine_autonomy #406 (cited in this repository's `.agent/work-plans/issue-164/progress.md:356`), and `docs/interfaces.md:284` (both GitHub and field `jazzy`) says "The assessing node must implement this rule, so that producer and consumers read one statement"; line 304 states `area_covered` the old way. The follow-up issue in unh_marine_autonomy should cite #406 and those lines with the message comments (`CoverageAssessment.msg` 17-27 and 49, `CoverageContribution.msg` 8-12 and 30), and the pull request should say the node departs from the stated interface until it lands.
+4. **[Consequences] (nit) The 60 s WARN wording.** It blames clock mismatch ("the source's stamps are not on this node's clock"); in case (a) of finding 1 (a CUBE whose sheet last changed more than 60 s before the reset) it fires for a source on the right clock. Leave as is, or list it in #189.
+5. **[Principle alignment] (nit) Verification text is stale.** `<package_worktree>/build.sh` and `test.sh` exist now (not missing). The demo's threshold: `demo_params.yaml` sets 0.7, but the field `marine_simulation/README.md` bullet says `coverage_threshold` (0.5); quote the parameter, not a number.
+
+### Other checks (no finding)
+
+- Demo auto reset (field `unh_marine_simulation`, `README.md:833-875`): `/asv_sim/sim_reset`, then the CUBE's `~/reset`, then, after the CUBE answers or 10 s, the scorer's: the CUBE first, as the gate assumes. A CUBE reset that is refused (`draft_dir` set) or times out leaves its old sheet; its next grid passes the gate (fresh stamp) and brings the window back: a CUBE failure, not the gate's.
+- Zero stamp: the CUBE cannot produce one after a ping; passes and never clears (test `WithoutAResetStampsAreNotJudgedAndAZeroStampIsNeverGated`). Future stamp: clears at once (WARN at reset when a source's latest stamp is ahead); no test, as the plan says.
+- Several sources: separate `SourceState`, one `reset_ns` for all; B's grid cannot clear A's gate. Publisher restart: no GID check; a restarted CUBE stamps from its first ping and clears the gate.
+- `h_surface` non-finite is rejected before scoring (`coverage_assessor.cpp:35`), so the new rule cannot count cells against a missing surface.
+- `test_coverage_assessor` has 34 cases after the merge, as stated.
+
+### Summary
+
+The merge plan is right as written (one conflict, resolution correct, test-only dependency). The part 4 risk put to the owner is overstated: the CUBE publishes only after a ping, stamped with that ping, so the gate costs data only for pings that change nothing, queue latency or clock skew; document it and test case (a), no code change. Part 5 needs its effect on `area_meeting_standard` and the reversed #406 decision stated correctly before the owner decides.
+
+### Recommended Actions
+
+- [ ] Rewrite part 4 item 1 and its owner question per finding 1; retarget the scorer-only reset test; add the README sentence on the CA window.
+- [ ] Correct the part 5 old rule and `area_meeting_standard` effect (finding 2) in the plan and the pull request description.
+- [ ] Name unh_marine_autonomy #406 and `docs/interfaces.md:284,304` in the follow-up issue and the pull request (finding 3).
+- [ ] Findings 4 and 5: #189 or fold in.
