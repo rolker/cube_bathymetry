@@ -1186,6 +1186,14 @@ TEST_F(PublishInFlight, StopBySignalEndsTheWorkerBeforeSpinUntilStoppedReturns)
     rclcpp::Parameter("publish_thread", true),
     rclcpp::Parameter("grid_publish_interval", 0.5)});
   auto node = std::make_shared<CubeBathymetry>(options);
+  // Declared after node, so destroyed before it: an ASSERT that returns while
+  // job 1 is held opens the latch before ~CubeBathymetry joins the worker,
+  // instead of hanging there (TearDown would open it only afterwards).
+  struct OpenOnExit
+  {
+    JobLatch & latch;
+    ~OpenOnExit() {latch.open();}
+  } open_on_exit{latch_};
   ASSERT_EQ(node->configure().id(), State::PRIMARY_STATE_INACTIVE);
   ASSERT_EQ(node->activate().id(), State::PRIMARY_STATE_ACTIVE);
   for (const auto & f : {frameAt("sensor_b", kLat, kLonB), frameAt("base_link", kLat, kLonB),
