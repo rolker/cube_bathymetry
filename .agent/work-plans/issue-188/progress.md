@@ -320,3 +320,19 @@ None.
 **Decision**: address
 
 Not asked again: the owner answered this at the publish checkpoint, before the pull request existed. Asked then: "Publish now (push and open the pull request to `jazzy`), with F1 fixed in the first round after CI?" His answer: "Publish (Recommended)". CI has since passed on `9164346` (Jazzy: `test_grid_window` 21 of 21, the package's 54 of 54, 2174 tests in the run with 0 failures). The one open box of the Integrated Review is F1: the README says "A WARN on every cloud" where the WARN is throttled.
+
+## Implementation
+**Status**: complete
+**When**: 2026-11-30 20:42 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**PR**: #190 at `8abcfa7`
+**Addressed**: Integrated Review at `9164346` (2026-11-30 20:32 -05:00)
+**Commits**: 8abcfa7
+
+### Actions
+- [x] README said "A WARN on every cloud" where the stale-cloud WARN is throttled to one per 5 s; now "A steady WARN with a constant "s before the latest transform" points at time sync." — `README.md:133-134`
+
+### Notes
+- Re-read the whole stale-cloud paragraph (`README.md:117-141`) against `decidePingTransform` and `pingCallback` (`cube_bathymetry/src/cube_bathymetry_node.hpp:3086-3177`): per-transform decision from tf2's backward exception, one retry of the stamp lookup when the latest common time is after the stamp, drop of a cloud stamped before the first pose, latest-transform fallback kept only for a stamp at or after the latest transform, WARN throttle 5000 ms naming seconds behind, buffer length and dropped count, static chains never dropped. Nothing else in the paragraph is untrue; no further change.
+- README-only change: no build or test run; CI runs after the host's push.
