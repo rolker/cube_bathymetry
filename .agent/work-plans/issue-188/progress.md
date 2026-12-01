@@ -955,3 +955,11 @@ Part 3, pull request #192. CI's Jazzy job passed on the pushed head (56 of 56 te
 **Mode**: enforce
 **Scope**: package
 **Conditions**: latest Integrated Review entry is at `4a7e336`, not the PR head `fcbda26` (stale review: touches `README.md`, which is not a merge-time document file)
+
+## Plan Authored
+**Status**: complete
+**When**: 2026-12-01 15:36 -05:00
+**By**: Claude Code Agent (claude-sonnet-5-5)
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `21dd3aa`
+
+Parts 4 and 5 (coverage_assessment): merge f874ba2 then ff47b98 by hash, one package.xml conflict (drop the duplicate lifecycle_msgs test_depend, keep rosgraph_msgs). Part 4 lists the reset-gate questions (stamp-based gate, scorer-only reset ignores an idle CUBE, clock domain, future and zero stamps); part 5 states the old and new drying rules with options A (take it, recommended), B (parameter, old default), C (leave out). coverage_assessment builds on Rolling here in 28 s (no Nav2 dependency).
