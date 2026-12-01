@@ -99,6 +99,16 @@ private:
   bool open_ = false;
 };
 
+// Opens a gate when it goes out of scope. Declared after the worker, so
+// destroyed before it: a fatal ASSERT that returns while a job waits on the
+// gate opens it before the worker's destructor joins that job, instead of
+// hanging there.
+struct OpenOnExit
+{
+  Gate & gate;
+  ~OpenOnExit() {gate.open();}
+};
+
 template<typename Pred>
 bool waitFor(Pred pred, std::chrono::milliseconds limit = std::chrono::milliseconds(5000))
 {
@@ -163,6 +173,7 @@ TEST(CoalescingWorker, MergesIntoTheWaitingJob)
       runs.push_back(j.ids);
     }, mergeJobs);
   auto gate = std::make_shared<Gate>();
+  OpenOnExit open_on_exit{*gate};
   EXPECT_FALSE(worker.submit(Job{{1}, gate}));
   ASSERT_TRUE(waitFor([&]() {return started.load();}));
   EXPECT_FALSE(worker.submit(Job{{2}, nullptr})) << "the first waiting job is not a merge";
@@ -193,6 +204,7 @@ TEST(CoalescingWorker, QuiesceDropsTheWaitingJobAndWaitsForTheRunningOne)
       finished = true;
     }, mergeJobs);
   auto gate = std::make_shared<Gate>();
+  OpenOnExit open_on_exit{*gate};
   worker.submit(Job{{1}, gate});
   ASSERT_TRUE(waitFor([&]() {return started.load();}));
   worker.submit(Job{{2}, nullptr});
@@ -234,6 +246,7 @@ TEST(CoalescingWorker, DrainRunsTheWaitingJobAndWaitsForBoth)
       ran.insert(ran.end(), j.ids.begin(), j.ids.end());
     }, mergeJobs);
   auto gate = std::make_shared<Gate>();
+  OpenOnExit open_on_exit{*gate};
   worker.submit(Job{{1}, gate});
   ASSERT_TRUE(waitFor([&]() {return started.load();}));
   worker.submit(Job{{2}, nullptr});
@@ -292,6 +305,7 @@ TEST(CoalescingWorker, StopFinishesTheRunningJobAndDropsTheRest)
       }
       ++runs;
     }, mergeJobs);
+  OpenOnExit open_on_exit{*gate};
   worker->submit(Job{{1}, gate});
   ASSERT_TRUE(waitFor([&]() {return started.load();}));
   worker->submit(Job{{2}, nullptr});
