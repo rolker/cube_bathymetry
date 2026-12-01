@@ -245,9 +245,14 @@ and the quantized coverage push with its tracker and catalog bookkeeping. On the
 projecting the snapshots into the `map` frame, filling the GridMap, converting and sending
 it. The cycle hands its `grid` over as soon as the window is snapshotted, before the coverage
 push, and its `~/tiles` after the push, so the collision-avoidance window does not wait for
-the push (nor for an error in it); inline, `grid` is sent at that point too, as before the
-worker. The `~/tiles` part waits behind the `grid` part or joins it while it waits, so on
-each topic the messages and their order are those of the inline path.
+the push; inline, `grid` is sent at that point too, as before the worker. An error in the
+push that ends the spin is the exception: `spinUntilStopped` stops the worker on its way
+out, so a `grid` part still waiting behind an earlier job is dropped, where inline it was
+already sent. The `~/tiles` part waits behind the `grid` part or joins it while it waits,
+so as long as no newer cycle merges into a waiting job, the messages on each topic and
+their order are those of the inline path. When one does (below), the older `grid` is
+superseded and never sent, and a tile changed in both cycles is sent once, in its newest
+state.
 The worker reads only the snapshots it was handed, which nothing else changes, so it
 needs no lock on the sheet; every ROS callback stays in the node's one default callback
 group on the `SingleThreadedExecutor`. At most one cycle waits for the worker: a newer one
