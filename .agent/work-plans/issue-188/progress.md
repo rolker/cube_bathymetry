@@ -848,3 +848,40 @@ Follow-ups to the `publish_thread` worker (#188 part 3 review, round 1):
 - ThreadSanitizer (scratchpad build, `CMAKE_BUILD_TYPE=None`, `-fsanitize=thread -g -O1` on compiler and linker, `setarch -R`, `libtsan.so.2` linked): `test_publish_worker` `[  PASSED  ] 10 tests.`, 0 reports; `test_grid_window --gtest_filter='PublishThread.*:PublishInFlight.*:PublishJobMerge.*'` `[  PASSED  ] 9 tests.`, 0 reports (the two known libtf2 reports did not appear this run).
 - `ament_uncrustify` and `ament_cpplint` on `cube_bathymetry_node.hpp` and `test_grid_window.cpp`: no problems.
 - Not run: Jazzy build (not available here).
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-01 14:19 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+
+**Branch**: feature/issue-188 at `bbfdec3`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: whole-diff classification as in round 1, +2327 lines, a new thread in vessel code that publishes the collision-avoidance `grid`; this round scaled to the fix pass 512461e, 2b59ddc, 00908c4, 276a9c3, 82b01e6)
+**Must-fix**: 0 | **Suggestions**: 7
+**Round**: 5 (round 2 of part 3) | **Ship**: recommended — no must-fix findings; remaining suggestions can be applied or tracked
+
+Specialists: static analysis (cppcheck warning,performance on `cube_bathymetry_node.hpp`, `test_grid_window.cpp`: clean), plan drift (the fix pass matches the owner's 13:57 checkpoint: suggestions 1-4 and 8 fixed, 5-7 to #189), Claude adversarial (fresh subagent, 0 must-fix, 1 suggestion), cross-model gemini and codex (both complete), and the lead's read of every changed path.
+
+### Findings
+- [ ] (suggestion) Test flake introduced by the split: `ping()` returns when the cycle's `grid` arrives, which can now come from a job holding only the `grid` part while that cycle's `~/tiles` part waits; on a loaded host the next cycle's parts merge into it, the merged job sends tiles in `GridIndex` order (and a twice-changed tile once), and the index-by-index comparison with the inline run fails. Wait for `publishWorkerIdle` after each ping in `runSequence` — `cube_bathymetry/test/test_grid_window.cpp:869-874,896-899`
+- [ ] (suggestion) README overclaims: "nor for an error in it" — on the coverage-pass exception path `spinUntilStopped`'s catch stops the worker, which drops a `grid` part still waiting behind an earlier job (codex); and "on each topic the messages and their order are those of the inline path" holds only absent a merge. Qualify both (or drain instead of stop in the catch path; the process is exiting by rethrow either way) — `README.md:243-247`, `cube_bathymetry/src/cube_bathymetry_node.hpp:3851-3854`
+- [ ] (suggestion) No test pins the split: with 512461e reverted to one dispatch after the push, every test still passes (by reading). An inline-mode test with the job hook expecting each cycle's jobs as (`grid`, 0 tiles) then (no `grid`, n tiles) would pin it deterministically (a worker-mode `jobs[0].tiles == 0` check would flake: the tiles part can merge before the worker wakes) — `cube_bathymetry/test/test_grid_window.cpp`
+- [ ] (suggestion) `grid_jobs_merged` changed meaning: cycle N+1's `grid` part folding into cycle N's waiting tiles-only part counts as a merge though no window is superseded, so the counter now rises one cycle sooner and no longer implies a dropped `grid`. Count only when a waiting `grid` is replaced, or say so in the README — `cube_bathymetry/src/cube_bathymetry_node.hpp:1762-1764`, `README.md:228`
+- [ ] (suggestion) A running `~/tiles` batch holds the worker, so a newer `grid` waits for the whole batch (codex). Not a regression (the field commit's single job and the inline path do the same), but with the parts now separate, a `grid` waiting could be given priority between tile sends; text for #189 — `cube_bathymetry/src/cube_bathymetry_node.hpp:1706-1724`
+- [ ] (suggestion) A newest window whose snapshots project no finite cell still replaces a valid waiting `grid` in the merge, and then publishes nothing; inline would have sent the older one (gemini, pre-existing field merge semantics). Text for #189 — `cube_bathymetry/src/cube_bathymetry_node.hpp:1650-1657,1915`
+- [ ] (suggestion) `test_publish_worker` gate tests: if the worker starts just after a `waitFor` times out, the fatal ASSERT returns before `gate->open()` and the worker's destructor hangs on the gate (codex; field tests, the pattern round 1 fixed in `test_grid_window`). A gate-opening guard declared after the worker — `cube_bathymetry/test/test_publish_worker.cpp:167` and the quiesce/drain/stop tests
+
+### Checked and fine (no finding)
+- Interleavings of two submits against one running and one waiting slot: idle worker (grid runs, tiles wait without a wait start); grid still waiting (tiles merge in, not counted); previous cycle's tiles part waiting (grid N+1 merges in, takes the wait start, tiles kept; tiles N+1 then merge newest per index: no tile lost); previous cycle's grid+tiles waiting (grid replaced by the newer, tiles kept). An older `grid` can never follow a newer one: one submitter, one FIFO worker, merges keep the newest window.
+- Grid-only and tiles-only jobs: empty parts are never dispatched; `runGridPublishJob` guards `has_ca`/`tiles.empty()` and both publishers; no empty publish, no null dereference. With no window the tiles part becomes the first part.
+- Lifecycle: `publishBounded` runs only in `pingCallback`, in the node's mutually exclusive default callback group; transitions and `~/reset` are services in the same group, so nothing interleaves between the two submits (a reset "inside a cycle" cannot happen; it would only be possible with a direct cross-thread transition call, which nothing makes). Deactivate drains both parts; reset drops a waiting part of the old session after the cycle, never between its parts.
+- Inline: the `grid` part runs before `publishDirtyTiles`, the tiles part after; each part publishes only its own topic, nothing twice; `handoff` and `worker_wait` not recorded.
+- Phase accounting: `publish`, `snapshot`, `coverage_push`, `evict` once per cycle; `handoff` one sum with the worker only; `worker_wait` only for a job carrying a start, set by the cycle's first part (or taken over in a merge); matches the README.
+- Fix note (e): the reading is right. Better than the field commit (grid never submitted when the push threw), equal to the pre-field inline path when the worker was idle, worse only when the grid part was waiting; the process ends by rethrow, so it is worth the README qualification above, not more.
+- Tests: 2b59ddc's six timings now read inside the `OpenLater` scope and can fail (300 ms hold vs 0.25 s); 00908c4's guard is destroyed before `node` and opens the latch first; `ResetLeavesTheWorkerIdle` lost nothing the in-flight reset test does not check; the new merge test covers replace/keep grid, newest-per-index tiles, no tile loss and the wait start. `startWithJobsInFlight` still yields one running and one waiting job whether or not cycle 1's tiles merged into job 1.
+- Jazzy: no new API; the friend-struct alias to the private nested type, aggregate `Job::Tile{...}`, `insert_or_assign` and the local guard struct are C++17.
+
+### Verified
+- Rolling, build dir first on `LD_LIBRARY_PATH`: `make -j4 cube_bathymetry_node test_node_lifecycle test_ingest_stats test_publish_worker`; `test_ingest_stats` 40 passed; `ROS_DOMAIN_ID=87 test_node_lifecycle` 68 passed; `test_publish_worker` 10 passed; `test_grid_window` with the temporary `(*helper_)` change (restored, `git status` clean) at `ROS_DOMAIN_ID=87`: 33 passed.
+- Not run: ThreadSanitizer (fix pass's clean run relied on), Jazzy build (CI), uncrustify/cpplint, mutation tests.
