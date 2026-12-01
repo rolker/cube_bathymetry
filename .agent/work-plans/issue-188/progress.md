@@ -623,3 +623,13 @@ Asked whether to add two items to follow-up issue #189 (report sources and publi
 **Decision**: proceed
 
 Part 2, pull request #191. CI's Jazzy job passed on the pushed head (55 of 55 test programs; test_ingest_stats 39, test_grid_window 23): the first Jazzy compile of this part. No PR-mode review round was run; `f3ce79c` (a stall that lost nothing is an INFO line) had no review beyond CI, and the owner was told so. Asked: "Merge it?" Owner's answer: "Merge now (Recommended)".
+
+## Merge (report-only)
+**Status**: complete
+**When**: 2026-12-01 12:28 -05:00
+**By**: merge_pr.sh (Claude Code Agent)
+
+**PR**: #191 at `65390bd`
+**Mode**: enforce
+**Scope**: package
+**Conditions**: latest Integrated Review entry is at `4a7e336`, not the PR head `65390bd` (stale review: touches `README.md`, which is not a merge-time document file)
