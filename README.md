@@ -178,7 +178,10 @@ back with the first cloud.
   under 8 of the last 16, and a gap is not taken as a period sample, so the upper quartile
   never reaches them), and a source WITHOUT sequence numbers WARNs every window. The boats'
   sonars number their clouds (Fast DDS), so there it only prints. What it cannot tell: a lost cloud from one never
-  produced; sustained loss of half the clouds or more, which it learns as the cadence; and,
+  produced; a quarter or more of the clouds lost at random, which is under-counted (the gaps
+  reach 8 of 16 by chance and are re-learned as the cadence: simulated at 10 Hz, 30 % loss is
+  estimated at about half the clouds lost and 40 % at about a quarter, though the line still
+  WARNs nearly every window without sequence numbers); and,
   for about 48 intervals after the ping rate speeds up, a hole shorter than 1.8 old periods.
   Only sequence numbers count those.
 - **queue wait**: from middleware receipt to the callback, which is the backlog in time;

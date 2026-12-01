@@ -128,8 +128,9 @@ private:
     bool has_sequence = false;
   /// Heuristic, from header stamps: intervals longer than gap_factor x the
   /// upper quartile of the recent intervals. It cannot tell a lost message
-  /// from one the source never produced (a sonar that paused), and it learns
-  /// sustained loss of half the messages or more as the source's cadence.
+  /// from one the source never produced (a sonar that paused), and it
+  /// under-counts a quarter or more of the messages lost at random, whose gaps
+  /// reach kRelearnAfterGaps by chance and are re-learned as the cadence.
     std::size_t stamp_gaps = 0;
   /// Messages the long intervals imply are missing: sum of
   /// round(interval / period) - 1, at least 1, over the gaps. Same caveat.
@@ -242,8 +243,9 @@ public:
   /// intervals were gaps: then gaps are the source's cadence, not loss. A ping
   /// rate that slows past gap_factor (a range or mode change) gives this many
   /// gaps in a row; a multi-ping pattern (short, long, short, long) that starts
-  /// after the period was learned gives one every other interval. One outage,
-  /// or loss scattered over less than half the intervals, never reaches it.
+  /// after the period was learned gives one every other interval. One outage
+  /// never reaches it; loss of a quarter or more of the messages at random
+  /// reaches it by chance (SourceReport::stamp_gaps).
   /// Eight: the same evidence min_intervals asks for by default before a period
   /// is trusted at all, and at most eight false gaps, once, per change.
     static constexpr std::size_t kRelearnAfterGaps = 8;
