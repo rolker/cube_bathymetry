@@ -279,3 +279,13 @@ Traced every path through `decidePingTransform`: kFound comes only from a lookup
 
 ### Findings
 - [ ] (suggestion) README says "A WARN on every cloud" where the WARN is throttled to one per 5 s two lines later; say "a steady WARN" — `README.md:134` (gemini 5)
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-11-30 20:19 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: publish
+
+Asked: "Publish now (push and open the pull request to `jazzy`), with F1 fixed in the first round after CI?", with the guard's start-up consequence stated (clouds stamped before the pose source's first sample are now dropped and counted: about 6 at 20 Hz with 300 ms of latency, once per node start and after a pose outage over 10 s). Owner's answer: "Publish (Recommended)", so the start-up drop stands. Asked: "Which default should `soundings_queue_depth` have?" Owner's answer: "100, as the field commit (Recommended)". Asked whether to open the follow-up issue (no forward age limit on the latest-transform fallback; eviction gated by the publish interval; backward or future stamp jumps; zero-stamped clouds); owner's answer: "Open it (Recommended)". Opened as 189. Round 3's one suggestion (README "A WARN on every cloud" where it is throttled) is fixed in the first round after CI.
