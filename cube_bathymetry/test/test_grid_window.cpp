@@ -33,6 +33,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -1154,6 +1155,64 @@ TEST_F(PublishInFlight, DestructionJoinsTheRunningJobAndDropsTheWaitingOne)
   EXPECT_GE(elapsedS(start), 0.25) << "destruction did not wait for the running job";
   EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran";
   expectNothingAfter(1, 1);
+}
+
+// SIGINT/SIGTERM shut the context down and spin() returns with no transition.
+// spinUntilStopped then stops the worker before it returns: it waits for the
+// running job and drops the waiting one, so nothing runs on until the node's
+// destructor, after main's rclcpp::shutdown(). The node has a context of its
+// own here, so shutting it down leaves the suite's context alone, and its
+// frames go straight into its tf buffer.
+TEST_F(PublishInFlight, StopBySignalEndsTheWorkerBeforeSpinUntilStoppedReturns)
+{
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  rclcpp::NodeOptions options;
+  options.context(context);
+  options.parameter_overrides({
+    rclcpp::Parameter("map_frame", std::string("demo_map")),
+    rclcpp::Parameter("cell_size", 1.0),
+    rclcpp::Parameter("publish_thread", true),
+    rclcpp::Parameter("grid_publish_interval", 0.5)});
+  auto node = std::make_shared<CubeBathymetry>(options);
+  ASSERT_EQ(node->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  for (const auto & f : {frameAt("sensor_b", kLat, kLonB), frameAt("base_link", kLat, kLonB),
+      frameAt("demo_map", kLat, kLonA)})
+  {
+    CubeBathymetryTestAccess::addTransform(*node, f, true);
+  }
+  CubeBathymetryTestAccess::setPublishJobHook(*node,
+    [this](bool has_grid, std::size_t tiles) {latch_.enter(has_grid, tiles);});
+  auto cloud = patchCloud("sensor_b", kLat, kLonB, 50.0);
+  CubeBathymetryTestAccess::deliverPing(*node, cloud);
+  ASSERT_TRUE(latch_.waitForJobs(1)) << "job 1 never started";
+  cloud = patchCloud("sensor_b", kLat, kLonB, 50.6);
+  CubeBathymetryTestAccess::deliverPing(*node, cloud);
+  ASSERT_FALSE(CubeBathymetryTestAccess::publishWorkerIdle(*node));
+
+  rclcpp::ExecutorOptions executor_options;
+  executor_options.context = context;
+  rclcpp::executors::SingleThreadedExecutor executor(executor_options);
+  std::atomic<bool> returned{false};
+  std::thread spinner([&]() {
+      spinUntilStopped(node, executor);
+      returned = true;
+    });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const auto start = std::chrono::steady_clock::now();
+  {
+    OpenLater opener(latch_, kHold);
+    context->shutdown("test: as SIGINT does");
+    spinner.join();
+  }
+  EXPECT_TRUE(returned.load());
+  EXPECT_GE(elapsedS(start), 0.25) << "spinUntilStopped did not wait for the running job";
+  EXPECT_FALSE(CubeBathymetryTestAccess::hasPublishWorker(*node));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(latch_.jobs().size(), 1u) << "the waiting job ran after spinUntilStopped returned";
+  node.reset();
+  EXPECT_EQ(latch_.jobs().size(), 1u);
 }
 
 namespace

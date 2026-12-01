@@ -1013,6 +1013,19 @@ public:
     return LifecycleNode::on_shutdown(state);
   }
 
+  /// End the grid publish worker (publish_thread), for a stop with no lifecycle
+  /// transition: spinUntilStopped() after the executor has returned. Drops a
+  /// waiting job, waits for a running one and joins the thread, so no job runs
+  /// on after the process has begun to stop. A job that was already running
+  /// when SIGINT/SIGTERM shut the context down may still send on it; rclcpp
+  /// ignores a publish on a shut-down context. Any later cycle (none, once the
+  /// executor has stopped) would run inline; the next configure starts a new
+  /// worker.
+  void stopPublishWorker()
+  {
+    publish_worker_.reset();
+  }
+
   /// Write every tile accumulated since the last periodic save, for a stop that
   /// cannot be refused: the shutdown transition, and the process stopping on
   /// SIGINT/SIGTERM (spinUntilStopped(), after the executor has stopped). Logs
@@ -3786,6 +3799,10 @@ private:
 /// callback it is running has finished, which is what keeps the flush from
 /// racing a callback. If a callback throws out of spin(), the flush still runs
 /// (the executor has stopped by then) before the exception goes on.
+///
+/// The grid publish worker is stopped first (stopPublishWorker): the signal
+/// makes no transition, so without this a waiting job would run on until the
+/// node's destructor, after main's rclcpp::shutdown().
 inline void spinUntilStopped(
   const std::shared_ptr<CubeBathymetry> & node,
   rclcpp::executors::SingleThreadedExecutor & executor)
@@ -3794,9 +3811,11 @@ inline void spinUntilStopped(
   try {
     executor.spin();
   } catch (...) {
+    node->stopPublishWorker();
     node->flushForStop();
     throw;
   }
+  node->stopPublishWorker();
   node->flushForStop();
 }
 
