@@ -35,10 +35,16 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <functional>
+#include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -47,6 +53,7 @@
 #include "grid_map_msgs/msg/grid_map.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rcutils/logging.h"
 #include "rmw/features.h"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
@@ -107,6 +114,24 @@ struct CubeBathymetryTestAccess
   static cube::IngestReport takeIngestReport(CubeBathymetry & n)
   {
     return n.ingest_stats_.take(CubeBathymetry::steadyNowNs());
+  }
+  static bool hasPublishWorker(const CubeBathymetry & n)
+  {
+    return static_cast<bool>(n.publish_worker_);
+  }
+  static bool publishWorkerIdle(const CubeBathymetry & n)
+  {
+    return !n.publish_worker_ || n.publish_worker_->idle();
+  }
+  static std::map<std::string, cube::DurationSummary> takePhases(CubeBathymetry & n)
+  {
+    return n.phase_timings_.takeDurations();
+  }
+  static bool reset(CubeBathymetry & n)
+  {
+    bool ok = false;
+    n.resetSession(ok);
+    return ok;
   }
 };
 
@@ -767,4 +792,205 @@ TEST_F(GridWindow, DroppedCloudsShowInTheIngestReport)
   EXPECT_TRUE(report.warrants_warning());
   EXPECT_EQ(droppedOld(), 1u);
   EXPECT_GT(residentTiles(), 0u);
+}
+
+namespace
+{
+
+// Bitwise equality of two GridMap messages (NaN == NaN).
+::testing::AssertionResult sameGridMessage(
+  const grid_map_msgs::msg::GridMap & a, const grid_map_msgs::msg::GridMap & b)
+{
+  if (a.header != b.header || a.info != b.info || a.layers != b.layers ||
+    a.data.size() != b.data.size())
+  {
+    return ::testing::AssertionFailure() << "header, geometry or layers differ";
+  }
+  for (std::size_t i = 0; i < a.data.size(); ++i) {
+    const auto & x = a.data[i].data;
+    const auto & y = b.data[i].data;
+    if (x.size() != y.size() ||
+      (!x.empty() && std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) != 0))
+    {
+      return ::testing::AssertionFailure() << "layer " << a.layers[i] << " differs";
+    }
+  }
+  return ::testing::AssertionSuccess();
+}
+
+}  // namespace
+
+// The publish split, end to end: the same clouds through a node with the worker
+// (the default) and one without (publish_thread false, the old single-threaded
+// path) put the same messages on `grid` and `~/tiles`, bit for bit.
+class PublishThread : public GridWindow
+{
+public:
+  struct Run
+  {
+    std::vector<grid_map_msgs::msg::GridMap::ConstSharedPtr> grids;
+    std::vector<grid_map_msgs::msg::GridMap::ConstSharedPtr> tiles;
+    std::map<std::string, cube::DurationSummary> phases;
+  };
+
+  Run runSequence(bool publish_thread)
+  {
+    grids_.clear();
+    Run run;
+    auto tiles_sub = helper_->create_subscription<grid_map_msgs::msg::GridMap>(
+      "/cube_bathymetry/tiles", rclcpp::QoS(100).best_effort(),
+      [&run](grid_map_msgs::msg::GridMap::ConstSharedPtr msg) {run.tiles.push_back(msg);});
+    publishFrames();
+    startNode({rclcpp::Parameter("publish_thread", publish_thread),
+        rclcpp::Parameter("grid_publish_interval", 0.5)});
+    EXPECT_EQ(CubeBathymetryTestAccess::hasPublishWorker(*node_), publish_thread);
+    double stamp = 50.0;
+    for (int i = 0; i < 6; ++i) {
+      ping("sensor_b", kLonB, stamp);
+      stamp += 0.6;
+      ping("sensor_a", kLonA, stamp);
+      stamp += 0.6;
+    }
+    spin(std::chrono::milliseconds(500));
+    run.grids = grids_;
+    run.phases = CubeBathymetryTestAccess::takePhases(*node_);
+    EXPECT_EQ(node_->deactivate().id(), State::PRIMARY_STATE_INACTIVE);
+    EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+    EXPECT_EQ(node_->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
+    exe_.remove_node(node_->get_node_base_interface());
+    node_.reset();
+    return run;
+  }
+};
+
+TEST_F(PublishThread, WorkerAndInlinePublishSendTheSameMessages)
+{
+  const Run threaded = runSequence(true);
+  const Run inline_run = runSequence(false);
+  ASSERT_EQ(threaded.grids.size(), 12u) << "every cloud past the interval publishes";
+  ASSERT_EQ(threaded.grids.size(), inline_run.grids.size());
+  for (std::size_t i = 0; i < threaded.grids.size(); ++i) {
+    EXPECT_TRUE(sameGridMessage(*threaded.grids[i], *inline_run.grids[i])) << "grid " << i;
+  }
+  ASSERT_FALSE(threaded.tiles.empty());
+  ASSERT_EQ(threaded.tiles.size(), inline_run.tiles.size());
+  for (std::size_t i = 0; i < threaded.tiles.size(); ++i) {
+    EXPECT_TRUE(sameGridMessage(*threaded.tiles[i], *inline_run.tiles[i])) << "tile " << i;
+  }
+  // The worker's phases are timed in both modes (inline, they run on the
+  // executor), and the snapshot is what the soundings thread pays in both.
+  for (const Run * run : {&threaded, &inline_run}) {
+    EXPECT_EQ(run->phases.count("snapshot"), 1u);
+    EXPECT_EQ(run->phases.count("ca_build_send"), 1u);
+    EXPECT_EQ(run->phases.count("coverage_push"), 1u);
+  }
+  EXPECT_EQ(threaded.phases.count("handoff"), 1u);
+  EXPECT_EQ(threaded.phases.count("worker_wait"), 1u);
+  EXPECT_EQ(inline_run.phases.count("handoff"), 0u) << "no hand-off without a worker";
+}
+
+// publish_thread defaults to true and is read_only.
+TEST_F(PublishThread, DefaultsToTheWorkerAndIsReadOnly)
+{
+  publishFrames();
+  startNode({});
+  EXPECT_TRUE(node_->get_parameter("publish_thread").as_bool());
+  EXPECT_TRUE(CubeBathymetryTestAccess::hasPublishWorker(*node_));
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("publish_thread", false)).successful);
+}
+
+// A reset waits for the worker: nothing built from the old sheet can follow it.
+TEST_F(PublishThread, ResetLeavesTheWorkerIdle)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("grid_publish_interval", 0.5)});
+  ping("sensor_b", kLonB, 70.0);
+  ASSERT_TRUE(CubeBathymetryTestAccess::reset(*node_));
+  EXPECT_TRUE(CubeBathymetryTestAccess::publishWorkerIdle(*node_));
+  const auto count = grids_.size();
+  spin(std::chrono::milliseconds(300));
+  EXPECT_EQ(grids_.size(), count) << "a grid arrived after the reset returned";
+}
+
+namespace
+{
+
+// Log lines captured through the rcutils output handler (the report test).
+std::mutex & capturedMutex()
+{
+  static std::mutex m;
+  return m;
+}
+std::vector<std::string> & captured()
+{
+  static std::vector<std::string> lines;
+  return lines;
+}
+
+void captureHandler(
+  const rcutils_log_location_t *, int, const char *, rcutils_time_point_value_t,
+  const char * format, va_list * args)
+{
+  char buf[8192];
+  va_list copy;
+  va_copy(copy, *args);
+  std::vsnprintf(buf, sizeof(buf), format, copy);
+  va_end(copy);
+  std::lock_guard<std::mutex> l(capturedMutex());
+  captured().emplace_back(buf);
+}
+
+}  // namespace
+
+// The periodic report: with clouds arriving on `soundings`, the timer logs the
+// "Soundings ingest over" line naming the source and the publish phases.
+TEST_F(GridWindow, TheIngestReportIsLogged)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("grid_publish_interval", 0.5),
+      rclcpp::Parameter("ingest_report_interval", 0.5)});
+  auto pub = helper_->create_publisher<sensor_msgs::msg::PointCloud2>(
+    "/soundings", rclcpp::SensorDataQoS());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (pub->get_subscription_count() == 0 && std::chrono::steady_clock::now() < deadline) {
+    spin(std::chrono::milliseconds(20));
+  }
+  ASSERT_GT(pub->get_subscription_count(), 0u);
+  const auto previous = rcutils_logging_get_output_handler();
+  rcutils_logging_set_output_handler(captureHandler);
+  const double t0 = helper_->now().seconds();
+  for (int i = 0; i < 30; ++i) {
+    // Current stamps, so the age in the line is the real one.
+    auto cloud = patchCloud("sensor_b", kLat, kLonB, t0 + 0.05 * i);
+    pub->publish(std::move(cloud));
+    spin(std::chrono::milliseconds(50));
+  }
+  spin(std::chrono::milliseconds(700));
+  rcutils_logging_set_output_handler(previous);
+  // The soundings-thread phases and the worker's can land in different windows,
+  // so they are looked for across all the lines, not in one.
+  std::string report;
+  bool saw_snapshot = false;
+  bool saw_worker = false;
+  {
+    std::lock_guard<std::mutex> l(capturedMutex());
+    for (const auto & line : captured()) {
+      if (line.find("Soundings ingest over") == std::string::npos) {
+        continue;
+      }
+      saw_snapshot = saw_snapshot || line.find(" snapshot ") != std::string::npos;
+      saw_worker = saw_worker || line.find(" ca_build_send ") != std::string::npos;
+      if (line.find("sensor_b:") != std::string::npos &&
+        line.find("|| publish:") != std::string::npos)
+      {
+        report = line;
+      }
+    }
+  }
+  ASSERT_FALSE(report.empty()) << "no ingest report with publish phases was logged";
+  RecordProperty("report", report);
+  std::cout << report << std::endl;
+  EXPECT_NE(report.find("missing by publisher seq 0"), std::string::npos) << report;
+  EXPECT_TRUE(saw_snapshot) << "no report named the snapshot phase";
+  EXPECT_TRUE(saw_worker) << "no report named the worker's ca_build_send phase";
 }

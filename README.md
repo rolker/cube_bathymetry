@@ -213,10 +213,47 @@ back with the first cloud.
   the step, and when that callback gap is over 0.5 s (a sonar at 2 Hz or slower, or the first
   cloud after a pause) it counts as one executor stall. The callback gaps and the
   report window are on this host's steady clock, which a clock step does not move.
-- after `||`, the publish side: each phase that ran on the executor (`publish`, `ca_grid`,
-  `tiles`, `evict`, and the `save`, `catalog`, `refresh_drain` and `disk_serve` timers) with
-  its count, mean and maximum. `callback busy` includes `publish` and `evict`, which run at the
-  end of the soundings callback.
+- after `||`, the publish side, each phase with its count, mean and maximum. On the soundings
+  (executor) thread: `publish` (the whole cycle the thread was held for), within it
+  `snapshot` (copying the window's and the changed tiles' values out of the sheet, which
+  runs CUBE's deferred median-queue flush) and `coverage_push` (the quantized
+  `~/coverage_tiles` push), and `handoff` (passing the job to the worker); `evict`; and the
+  `save`, `catalog`, `refresh_drain` and `disk_serve` timers. On the publish worker (or
+  inline, with `publish_thread` false): `ca_build_send` (project, fill, convert and send
+  `grid`), `tiles_build_send` (the `~/tiles` GridMaps) and `worker_wait` (hand-off to start).
+  Counters: `grid_jobs_merged` (a cycle folded into one still waiting) and
+  `grid_jobs_dropped` (a waiting cycle dropped by a deactivate or reset).
+  `callback busy` includes `publish` and `evict`, which run at the end of the soundings
+  callback; with the worker the worker's phases do not add to it, inline they are part of
+  `publish`.
+
+### The grid publish worker (`publish_thread`)
+
+| Parameter | Type / default | When read | What it does |
+|---|---|---|---|
+| `publish_thread` | bool, **`true`** | configure; `read_only` | Build and send the `grid` and `~/tiles` GridMaps on a worker thread instead of on the soundings thread. `false` is the old single-threaded path, with the same messages. |
+
+A publish cycle is split in two. On the soundings thread, where everything that reads or
+changes the sheet runs: the window selection, one **snapshot** per tile (the finite cells of
+`GeoGrid::values()`, taken once per tile even when it is both in the window and changed),
+and the quantized coverage push with its tracker and catalog bookkeeping. On the worker:
+projecting the snapshots into the `map` frame, filling the GridMap, converting and sending
+it. The worker reads only the snapshots it was handed, which nothing else changes, so it
+needs no lock on the sheet; every ROS callback stays in the node's one default callback
+group on the `SingleThreadedExecutor`. At most one cycle waits for the worker: a newer one
+replaces its `grid` and adds its tiles (newest per tile), so the worker never falls behind
+and no tile's latest state is lost. A deactivate, a reset, a cleanup and a shutdown wait for
+the worker and drop a waiting cycle, so no grid of the old session or of an inactive node
+goes out after them.
+
+Measured on a demo-sized window (`test_publish_worker`, `PublishSplit.StepTimings` with
+`CUBE_PUBLISH_BENCH_CELLS=500000 CUBE_PUBLISH_BENCH_CELL=2`: 4 tiles, 836 k finite cells,
+a 5.3 MB message): the snapshot holds the soundings thread for about 75 ms once the median
+queues are flushed (200 ms on the first cycle after a large batch), and the quantized push
+reads about 18 ms per changed tile; the worker spends about 37 ms projecting and 7 ms
+converting and serialising, plus the send. The snapshot is CUBE's own extraction and stays on
+the soundings thread; the worker removes the rest, and the de-duplicated snapshot removes the
+second `values()` the old path took for every changed tile.
 
 ## Starting a fresh sheet without restarting
 

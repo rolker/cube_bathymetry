@@ -685,6 +685,12 @@ if(BUILD_TESTING)
   ament_add_gtest(test_ingest_stats test/test_ingest_stats.cpp)
   target_link_libraries(test_ingest_stats cube_bathymetry_ingest_stats)
 
+  # The grid publish split (publish_thread): CoalescingWorker, snapshot projection
+  # equal to the pre-split projection, an ingest-while-publishing stress case (the
+  # data-race check under -fsanitize=thread) and step timings. No DDS traffic.
+  ament_add_gtest(test_publish_worker test/test_publish_worker.cpp TIMEOUT 300)
+  target_link_libraries(test_publish_worker cube_bathymetry_node_link)
+
   ament_add_gtest(test_detections_projector test/test_detections_projector.cpp)
   target_link_libraries(test_detections_projector cube_bathymetry)
 
