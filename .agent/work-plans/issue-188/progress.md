@@ -262,3 +262,20 @@ Title: cube_bathymetry: stale-pose and stamp-cursor edge cases on the ping path
 - Scratch copy of test_grid_window.cpp with the one-line Rolling fix `(*helper_)`, compiled from the build's flags, `ROS_DOMAIN_ID=87`, never committed and deleted: `[==========] 21 tests from 3 test suites ran.` `[  PASSED  ] 21 tests.`
 - Mutations (scratch headers, deleted): retry disabled fails `PoseArrivingBetweenTheLookupsIsNotMistakenForAnOldCloud`; fallback returning kNone fails `CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain` at the new ingest assertion (and `NewerCloudKeepsTheFallbackAndStartUpCloudIsDropped`).
 - ament_uncrustify and ament_cpplint clean on cube_bathymetry_node.hpp and test_grid_window.cpp. Jazzy not compiled here; tf2 names used are unchanged from the previous round (`tf2::BackwardExtrapolationException`, `tf2::ExtrapolationException`, `tf2::TransformException`, `tf2::TimePointZero`, `tf2_ros::Buffer::lookupTransform` with `rclcpp::Time` and `tf2::TimePoint`).
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-11-30 20:12 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+
+**Branch**: feature/issue-188 at `7880bbc`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: whole-diff classification, 1437 lines over 6 files, safety-relevant collision-avoidance output; round 3 scoped to 4ccd630 and 98749c2)
+**Must-fix**: 0 | **Suggestions**: 1
+**Round**: 3 | **Ship**: recommended — no must-fix findings; remaining suggestion can be applied or tracked
+
+Traced every path through `decidePingTransform`: kFound comes only from a lookup at the stamp (first or retry) or from `out = latest` when C is at or before the stamp; a cloud inside every edge's history succeeds on the first lookup; at most one retry, no loop; every tf2 exception (Lookup, Connectivity, InvalidArgument, extrapolation subclasses) is caught, non-extrapolation on the first lookup gives kNone exactly as the base `lookupAtOrLatest`; a non-extrapolation failure on the retry is dropped and counted as older (rare, buffer-clear only). Healthy boat: identical to base except a pose arriving between the lookups now interpolates at the stamp. Verified on Rolling: `make -j4 cube_bathymetry_node test_node_lifecycle` builds (no new warnings), `test_node_lifecycle` 68 passed; a scratch copy of `test_grid_window.cpp` (Rolling `(*helper_)` fix only, deleted after) compiled with `-std=gnu++17 -Wall -Wextra -Wpedantic` (GCC 15; no GCC 13 here) and passed 21 with `ROS_DOMAIN_ID=87`. Jazzy CI is the gate. Cross-model (gemini, codex) completed; their remaining findings were settled/deferred items (read_only window params, unresolved window_frame full set, zero-stamped clouds, stamp jumps, eviction gated by publish interval), a false positive (`have_vessel_pos_` is reset at cube_bathymetry_node.hpp:2532), or pre-existing test-fixture timing outside this round's scope.
+
+### Findings
+- [ ] (suggestion) README says "A WARN on every cloud" where the WARN is throttled to one per 5 s two lines later; say "a steady WARN" — `README.md:134` (gemini 5)
