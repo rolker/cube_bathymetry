@@ -409,7 +409,10 @@ a stale tide and a stale tide boat, a tide boat beyond the bound, a tide frame u
 the held-limit latch, the cumulative counters, the refusals for a moved map frame, before
 the first georeference and when unconfigured; grids queued from before the reset ignored
 and the first fresh one used, zero and unreset stamps never judged, the gate while
-inactive and across a reconfigure, and a sim clock set back after the reset), the map frame moving after the capture, the retry of a silent
+inactive and across a reconfigure, a sim clock set back after the reset, a scorer-only
+reset ignoring an unchanged sheet until a fresh grid restarts the score, one source's fresh
+grid leaving another's gate armed, a future stamp clearing the gate at once, and a zero
+stamp leaving it armed), the map frame moving after the capture, the retry of a silent
 unplaced source, the startup wait for `earth`, area arrival ordering and queue overflow, unset standards, `max_areas`, injected callback
 exceptions, incompatible QoS, the configure refusals and the read-only parameters. The
 launch file has its own `launch_testing` test (`test_launch_lifecycle.py`, own
