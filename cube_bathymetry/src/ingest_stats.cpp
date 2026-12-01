@@ -148,14 +148,21 @@ double IngestStats::mean(const std::deque<double> & values)
 void IngestStats::record(const IngestSample & sample)
 {
   if (window_start_ns_ == 0) {
-    window_start_ns_ = sample.callback_ns;
+    window_start_ns_ = sample.callback_steady_ns;
   }
   ++received_;
 
-  // Executor-side lag: the gap since the previous callback, and how long this
-  // message sat in the subscription queue.
-  if (last_callback_ns_ != 0 && sample.callback_ns >= last_callback_ns_) {
-    const double gap = 1e-9 * static_cast<double>(sample.callback_ns - last_callback_ns_);
+  // Executor-side lag: the gap since the previous callback (steady clock), and
+  // how long this message sat in the subscription queue (system clock, as the
+  // rmw's receive time is). A negative wait is a system-clock step back between
+  // the receipt and the callback, not an unknown wait: it counts as none.
+  const bool wait_known = sample.received_ns > 0;
+  const double wait = wait_known ?
+    1e-9 * static_cast<double>(std::max<std::int64_t>(sample.callback_ns - sample.received_ns, 0)) :
+    0.0;
+  if (last_callback_ns_ != 0 && sample.callback_steady_ns >= last_callback_ns_) {
+    const double gap =
+      1e-9 * static_cast<double>(sample.callback_steady_ns - last_callback_ns_);
     max_callback_gap_s_ = std::max(max_callback_gap_s_, gap);
     if (gap > stall_threshold_s_) {
       // A stall only when the message that ends the gap was already waiting
@@ -164,17 +171,14 @@ void IngestStats::record(const IngestSample & sample)
       // only the newest clouds, which waited about depth / rate of the gap.
       // With no receipt time, any long gap counts, as there is nothing to
       // tell the two apart.
-      const bool wait_known = sample.received_ns > 0 && sample.callback_ns >= sample.received_ns;
-      const double wait = wait_known ?
-        1e-9 * static_cast<double>(sample.callback_ns - sample.received_ns) : 0.0;
       if (!wait_known || wait > kStallQueueWaitFraction * gap || wait > stall_threshold_s_) {
         ++stalls_;
       }
     }
   }
-  last_callback_ns_ = sample.callback_ns;
-  if (sample.received_ns > 0 && sample.callback_ns >= sample.received_ns) {
-    queue_wait_.add(1e-9 * static_cast<double>(sample.callback_ns - sample.received_ns));
+  last_callback_ns_ = sample.callback_steady_ns;
+  if (wait_known) {
+    queue_wait_.add(wait);
   }
 
   SourceState & state = sources_[sample.source];

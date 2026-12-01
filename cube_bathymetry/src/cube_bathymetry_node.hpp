@@ -3188,6 +3188,12 @@ private:
       std::chrono::system_clock::now().time_since_epoch()).count();
   }
 
+  static std::int64_t steadyNowNs()
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
   /// A timer callback that also records how long it held the executor, under
   /// @p phase in the periodic ingest report: every timer runs on the thread that
   /// takes the soundings, so its time is time the soundings queue fills.
@@ -3221,6 +3227,7 @@ private:
       sample.now_s = now().seconds();
       sample.received_ns = rmw_info.received_timestamp;
       sample.callback_ns = systemNowNs();
+      sample.callback_steady_ns = steadyNowNs();
       ingest_stats_.record(sample);
     }
     pingCallback(msg);
@@ -3257,7 +3264,7 @@ private:
   /// (IngestReport::warrants_warning).
   void logIngestReport()
   {
-    const cube::IngestReport report = ingest_stats_.take(systemNowNs());
+    const cube::IngestReport report = ingest_stats_.take(steadyNowNs());
     auto phases = phase_timings_.takeDurations();
     auto counters = phase_timings_.takeCounters();
     if (cube::ingestWindowIsIdle(report, phases, counters, timer_phases_)) {

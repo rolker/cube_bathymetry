@@ -54,8 +54,16 @@ cube::IngestSample sample(
   s.stamp_s = stamp_s;
   s.now_s = stamp_s;   // age 0 unless a test sets it
   s.callback_ns = kT0 + static_cast<std::int64_t>(stamp_s * 1e9);
+  s.callback_steady_ns = s.callback_ns;   // the two clocks agree unless a test steps one
   s.received_ns = s.callback_ns;   // no queue wait unless a test sets it
   return s;
+}
+
+// Callback entry at @p ns on both clocks.
+void atCallback(cube::IngestSample & s, std::int64_t ns)
+{
+  s.callback_ns = ns;
+  s.callback_steady_ns = ns;
 }
 
 const cube::SourceReport & sourceIn(const cube::IngestReport & r, const std::string & name)
@@ -396,7 +404,7 @@ TEST(IngestStats, QueueWaitAndBacklog)
   // 100 messages over 10 s (10/s); the worst waited 2 s in the queue.
   for (int i = 0; i < 100; ++i) {
     cube::IngestSample s = sample("a", 0.1 * i);
-    s.callback_ns = kT0 + i * (kSecond / 10);
+    atCallback(s, kT0 + i * (kSecond / 10));
     s.received_ns = s.callback_ns - (i == 50 ? 2 * kSecond : kSecond / 100);
     stats.record(s);
   }
@@ -428,7 +436,7 @@ TEST(IngestStats, CallbackGapsAndStalls)
   const std::int64_t at[] = {0, 100, 200, 900, 1000, 1700, 1800};   // ms
   for (std::int64_t ms : at) {
     cube::IngestSample s = sample("a", 0.001 * static_cast<double>(ms));
-    s.callback_ns = kT0 + ms * 1000000LL;
+    atCallback(s, kT0 + ms * 1000000LL);
     s.received_ns = s.callback_ns - ((ms == 900 || ms == 1700) ? 650 : 1) * 1000000LL;
     stats.record(s);
   }
@@ -448,7 +456,7 @@ TEST(IngestStats, GapWithoutAWaitingCloudIsNotAStall)
   const std::int64_t at[] = {0, 100, 200, 900, 1000, 1700, 1800};   // ms
   for (std::int64_t ms : at) {
     cube::IngestSample s = sample("a", 0.001 * static_cast<double>(ms));
-    s.callback_ns = kT0 + ms * 1000000LL;
+    atCallback(s, kT0 + ms * 1000000LL);
     s.received_ns = s.callback_ns - 1000000LL;
     stats.record(s);
   }
@@ -493,7 +501,7 @@ TEST(IngestStats, ExecutorStallUnderSteadyTrafficCounts)
   for (int i = 0; i < 20; ++i, ++seq) {
     cube::IngestSample s = sample("a", 2.0 + 0.1 * i, seq);
     s.received_ns = kT0 + static_cast<std::int64_t>((2.0 + 0.1 * i) * 1e9);
-    s.callback_ns = kT0 + static_cast<std::int64_t>(3.9 * 1e9) + i * 1000000LL;
+    atCallback(s, kT0 + static_cast<std::int64_t>(3.9 * 1e9) + i * 1000000LL);
     stats.record(s);
   }
   const auto report = stats.take(kT0 + 5 * kSecond);
@@ -524,7 +532,7 @@ TEST(IngestStats, StallThatOverflowsTheQueueCounts)
     const double stamp = 5.9 + 0.1 * i;
     cube::IngestSample s = sample("a", stamp, seq);
     s.received_ns = kT0 + static_cast<std::int64_t>(stamp * 1e9);
-    s.callback_ns = kT0 + static_cast<std::int64_t>(6.9 * 1e9) + i * 1000000LL;
+    atCallback(s, kT0 + static_cast<std::int64_t>(6.9 * 1e9) + i * 1000000LL);
     stats.record(s);
   }
   const auto report = stats.take(kT0 + 8 * kSecond);
@@ -615,6 +623,38 @@ TEST(IngestStats, UnknownReceiptTimeFallsBackToTheGapAlone)
     stats.record(s);
   }
   EXPECT_EQ(stats.take(kT0 + 5 * kSecond).stalls, 3u);
+}
+
+// The system clock steps (GPS or chrony) while the steady clock runs on. A step
+// back between receipt and callback is no wait, not an unknown one, so a 1 Hz
+// sonar's gaps are not stalls; a step forward of 10 s inflates neither the callback
+// gap nor the window, which run on the steady clock.
+TEST(IngestStats, SystemClockStepsDoNotMakeStallsOrGaps)
+{
+  cube::IngestStats stats(1.8, 64, 8, 0.5);
+  for (int i = 0; i < 5; ++i) {
+    auto s = sample("a", static_cast<double>(i));
+    s.callback_ns = s.received_ns - 300000000LL;   // stepped back 0.3 s after receipt
+    stats.record(s);
+  }
+  const auto back = stats.take(kT0 + 5 * kSecond);
+  EXPECT_EQ(back.stalls, 0u) << "a negative wait is no wait";
+  EXPECT_EQ(back.queue_wait.count, 5u);
+  EXPECT_DOUBLE_EQ(back.queue_wait.max_s, 0.0);
+  EXPECT_FALSE(back.warrants_warning());
+
+  for (int i = 5; i < 10; ++i) {
+    auto s = sample("a", 0.1 * i + 4.5);
+    s.callback_steady_ns = kT0 + 5 * kSecond + (i - 5) * (kSecond / 10);
+    s.callback_ns = s.callback_steady_ns + (i >= 7 ? 10 * kSecond : 0);   // stepped forward
+    s.received_ns = s.callback_ns - 1000000LL;
+    stats.record(s);
+  }
+  const auto forward = stats.take(kT0 + 6 * kSecond);
+  EXPECT_NEAR(forward.window_s, 1.0, 1e-9);
+  EXPECT_NEAR(forward.max_callback_gap_s, 1.0, 1e-9) << "4 s to 5 s, not 11 s";
+  EXPECT_NEAR(forward.queue_wait.max_s, 0.001, 1e-9);
+  EXPECT_EQ(forward.stalls, 0u);
 }
 
 // take() closes the window: counters restart, but the per-source cursors carry
@@ -821,7 +861,7 @@ TEST(IngestStats, RecordCostMeasurement)
       s.stamp_s = 0.1 * static_cast<double>(n) + 0.001 * static_cast<double>(n % 7);
       s.now_s = s.stamp_s + 0.05;
       s.sequence = n + 1;
-      s.callback_ns = kT0 + static_cast<std::int64_t>(i) * 25000000LL;
+      atCallback(s, kT0 + static_cast<std::int64_t>(i) * 25000000LL);
       s.received_ns = s.callback_ns - 1000000LL;
       stats.record(s);
     };

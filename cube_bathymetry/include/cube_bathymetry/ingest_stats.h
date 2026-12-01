@@ -59,8 +59,12 @@ namespace cube
   /// System clock when the middleware received the message, ns; 0 when unknown.
   /// Cyclone DDS puts the take time here, which makes the queue wait about 0.
     std::int64_t received_ns = 0;
-  /// System clock at callback entry, ns.
+  /// System clock at callback entry, ns: compared with received_ns only (the
+  /// queue wait), since the rmw's receive time is on the system clock.
     std::int64_t callback_ns = 0;
+  /// Steady clock at callback entry, ns: the gaps between callbacks and the
+  /// report window, which a system-clock step (GPS, chrony) must not move.
+    std::int64_t callback_steady_ns = 0;
   };
 
 /// Count, sum and maximum of a duration, in seconds.
@@ -163,7 +167,7 @@ private:
   /// Messages that were waiting in the queue at the worst moment, estimated as
   /// max queue wait x the window's mean arrival rate. Compare with the depth.
     double estimated_max_backlog = 0.0;
-  /// Longest time between two consecutive soundings callbacks (system clock):
+  /// Longest time between two consecutive soundings callbacks (steady clock):
   /// a stalled executor, or simply no traffic; read it with `received`.
     double max_callback_gap_s = 0.0;
   /// Callback gaps over the stall threshold that the executor caused: the
@@ -213,7 +217,7 @@ public:
     void recordDropped(const std::string & source, IngestDropReason reason);
   /// Seconds spent in one callback.
     void recordCallbackDuration(double seconds);
-  /// Return the window that ended at @p now_ns (system clock) and start a new
+  /// Return the window that ended at @p now_ns (steady clock) and start a new
   /// one. Per-source cursors (last stamp, last sequence, recent intervals)
   /// carry over, so a gap that spans two windows is counted once.
     IngestReport take(std::int64_t now_ns);

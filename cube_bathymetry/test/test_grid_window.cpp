@@ -106,7 +106,7 @@ struct CubeBathymetryTestAccess
   }
   static cube::IngestReport takeIngestReport(CubeBathymetry & n)
   {
-    return n.ingest_stats_.take(CubeBathymetry::systemNowNs());
+    return n.ingest_stats_.take(CubeBathymetry::steadyNowNs());
   }
 };
 
