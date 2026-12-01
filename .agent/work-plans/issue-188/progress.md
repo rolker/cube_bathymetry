@@ -633,3 +633,11 @@ Part 2, pull request #191. CI's Jazzy job passed on the pushed head (55 of 55 te
 **Mode**: enforce
 **Scope**: package
 **Conditions**: latest Integrated Review entry is at `4a7e336`, not the PR head `65390bd` (stale review: touches `README.md`, which is not a merge-time document file)
+
+## Plan Authored
+**Status**: complete
+**When**: 2026-12-01 13:05 -05:00
+**By**: Claude Code Agent (claude-sonnet-5-5)
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `d3aaded`
+
+Part 3 of 5 (`7913170`, publish worker thread). Merge by `git merge --no-ff 7913170`: three conflicts (README.md report bullets, cube_bathymetry_node.hpp includes, test_grid_window.cpp three hunks), all keep-both; CMakeLists merges clean. Follow-ups planned: one `PhaseTimings::take()`, an intra-process guard, the idle-window rule; thread-safety stated as questions with code references, not asserted; ThreadSanitizer build in a scratch directory. Owner decision: `publish_thread` default, A `true` (field) or B `false` (recommended); no boat launch file is visible in any checkout, the demo's already sets it explicitly.
