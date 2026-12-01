@@ -203,8 +203,11 @@ back with the first cloud.
   (`now - header.stamp`, node clock). The age compares this host's clock with the sonar
   host's: a steady age that does not follow the queue wait is the offset between the two
   clocks (time sync), not backlog. No offset between hosts enters the queue wait or the
-  callback gaps: the wait is on this host's system clock (the rmw's receive time is), and a
-  step of that clock between receipt and callback reads as no wait; the callback gaps and the
+  callback gaps: the wait is on this host's system clock (the rmw's receive time is). A step
+  back of that clock between receipt and callback reads as no wait; a step forward there adds
+  the step to that cloud's wait, so for that window the queue wait max and `~N of depth` read
+  the step, and when that callback gap is over 0.5 s (a sonar at 2 Hz or slower, or the first
+  cloud after a pause) it counts as one executor stall (one WARN). The callback gaps and the
   report window are on this host's steady clock, which a clock step does not move.
 - after `||`, the publish side: each phase that ran on the executor (`publish`, `ca_grid`,
   `tiles`, `evict`, and the `save`, `catalog`, `refresh_drain` and `disk_serve` timers) with

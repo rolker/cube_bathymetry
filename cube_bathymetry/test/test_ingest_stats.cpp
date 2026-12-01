@@ -704,6 +704,42 @@ TEST(IngestStats, SystemClockStepsDoNotMakeStallsOrGaps)
   EXPECT_EQ(forward.stalls, 0u);
 }
 
+// A forward step of the system clock AFTER a cloud's receipt and before its callback
+// cannot be told from a wait: that cloud's wait reads the step. Under a 10 Hz
+// sonar (callback gaps 0.1 s, under the threshold) no stall; under a 1 Hz sonar
+// (callback gaps 1 s) one false stall, a WARN for that window. This documents what
+// the code does, not what it should do.
+TEST(IngestStats, SystemClockStepForwardAfterReceiptReadsAsAWait)
+{
+  cube::IngestStats fast(1.8, 64, 8, 0.5);
+  for (int i = 0; i < 10; ++i) {
+    auto s = sample("a", 0.1 * i);
+    s.received_ns = s.callback_ns - 1000000LL;
+    if (i == 5) {
+      s.callback_ns += 10 * kSecond;   // stepped forward 10 s after receipt
+    }
+    fast.record(s);
+  }
+  const auto ten_hz = fast.take(kT0 + kSecond);
+  EXPECT_NEAR(ten_hz.queue_wait.max_s, 10.001, 1e-6) << "the step reads as the wait";
+  EXPECT_EQ(ten_hz.stalls, 0u) << "a callback gap under the threshold is never a stall";
+
+  cube::IngestStats slow(1.8, 64, 8, 0.5);
+  for (int i = 0; i < 10; ++i) {
+    auto s = sample("a", static_cast<double>(i));
+    s.received_ns = s.callback_ns - 1000000LL;
+    if (i == 5) {
+      s.callback_ns += 10 * kSecond;
+    }
+    slow.record(s);
+  }
+  const auto one_hz = slow.take(kT0 + 10 * kSecond);
+  EXPECT_NEAR(one_hz.queue_wait.max_s, 10.001, 1e-6);
+  EXPECT_NEAR(one_hz.max_callback_gap_s, 1.0, 1e-9) << "the steady clock did not step";
+  EXPECT_EQ(one_hz.stalls, 1u) << "one false stall";
+  EXPECT_TRUE(one_hz.warrants_warning());
+}
+
 // take() closes the window: counters restart, but the per-source cursors carry
 // over, so a hole that spans the window boundary is still found, once.
 TEST(IngestStats, TakeResetsTheWindowButKeepsTheCursors)

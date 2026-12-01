@@ -174,7 +174,8 @@ void IngestStats::record(const IngestSample & sample)
   // Executor-side lag: the gap since the previous callback (steady clock), and
   // how long this message sat in the subscription queue (system clock, as the
   // rmw's receive time is). A negative wait is a system-clock step back between
-  // the receipt and the callback, not an unknown wait: it counts as none.
+  // the receipt and the callback, not an unknown wait: it counts as none. A
+  // step forward there is added to the wait, and cannot be told from one.
   const bool wait_known = sample.received_ns > 0;
   const double wait = wait_known ?
     1e-9 * static_cast<double>(std::max<std::int64_t>(sample.callback_ns - sample.received_ns, 0)) :
