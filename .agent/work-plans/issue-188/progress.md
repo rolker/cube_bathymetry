@@ -895,3 +895,33 @@ Specialists: static analysis (cppcheck warning,performance on `cube_bathymetry_n
 **Decision**: address
 
 Part 3. Round 2 of part 3's pre-push review approved the branch (0 must-fix, 7 suggestions). Asked how to publish; owner's answer: "Small fix pass, then push (Recommended)": fix suggestion 1 (test flake from the split), 2 (README claims), 3 (a test pinning grid-first), 7 (gate guards in `test_publish_worker`) and the README half of 4, then push and open the pull request with CI as the check and NO further review round. Asked whether to post the items left alone to #189; owner's answer: "Post to #189 (Recommended)" (posted).
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-01 15:15 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `04e9fea`
+**Addressed**: Local Review (Pre-Push) at `bbfdec3` (2026-12-01 14:19 -05:00)
+**Commits**: d4d2bc8, 8eea9e3, 93a4252, c10c446, 1c0ba22, 04e9fea
+
+Owner-chosen small pass (tests and README only, no production code); no review round follows, CI is the further check.
+
+### Actions
+- [x] Test flake: `runSequence` waits for `publishWorkerIdle` (5 s limit, EXPECT on timeout) after every ping. Other worker-mode tests checked: the `PublishInFlight` set and `StopBySignal` hold whether or not the tiles part merged into job 1 before it started (they check `has_grid`, `tiles > 0` on the drained job, counts of jobs and grids), so they need no change — `cube_bathymetry/test/test_grid_window.cpp` (d4d2bc8)
+- [x] README: "nor for an error in it" qualified (an error that ends the spin stops the worker, dropping a waiting `grid` part); the same-messages-and-order claim limited to no merge, with what a merge changes. Catch path unchanged — `README.md:243-253` (c10c446)
+- [x] New inline-mode test `PublishThread.EachCycleDispatchesItsGridThenItsTiles` pins (grid, 0 tiles) then (no grid, n tiles) per cycle. Local revert of the split (one dispatch after the push) makes it fail at `jobs.size()` (3 instead of 6); revert restored, `cube_bathymetry_node.hpp` unchanged — `cube_bathymetry/test/test_grid_window.cpp` (8eea9e3)
+- [x] `grid_jobs_merged` README text: a next-cycle grid part joining a waiting tiles-only part counts too, so a merge does not by itself mean a superseded grid — `README.md:228` (1c0ba22; deferred: code half is #189 item 16)
+- [x] Running `~/tiles` batch holds a newer `grid` — (deferred: #189 item 14)
+- [x] Empty newest window replaces a valid waiting `grid` — (deferred: #189 item 15)
+- [x] `test_publish_worker` gate tests: `OpenOnExit` guard declared after the worker in the merge, quiesce, drain and stop tests — `cube_bathymetry/test/test_publish_worker.cpp` (93a4252)
+
+### Verification (Rolling, this machine)
+- `make -j4 cube_bathymetry_node test_node_lifecycle test_ingest_stats test_publish_worker`: built
+- `./test_ingest_stats`: `[  PASSED  ] 40 tests.`
+- `ROS_DOMAIN_ID=87 ./test_node_lifecycle`: `[  PASSED  ] 68 tests.`
+- `./test_publish_worker`: `[  PASSED  ] 10 tests.`
+- `ROS_DOMAIN_ID=87 ./test_grid_window` (with the uncommitted Rolling `(*helper_)` change, restored before every commit): `[  PASSED  ] 34 tests.` (33 + the new one)
+- `--gtest_filter='PublishThread.*:PublishInFlight.*:PublishJobMerge.*' --gtest_repeat=20` with 20 busy loops on 20 CPUs (load average 19.9 at the end): 20 of 20 iterations `[  PASSED  ] 10 tests.`, exit 0
+- `ament_uncrustify`, `ament_cpplint` on both changed test files: no problems
+- Jazzy not compiled here; CI's Jazzy job is the first Jazzy compile (C++17, no newer gtest/rclcpp API used)
