@@ -289,3 +289,24 @@ Traced every path through `decidePingTransform`: kFound comes only from a lookup
 **Decision**: publish
 
 Asked: "Publish now (push and open the pull request to `jazzy`), with F1 fixed in the first round after CI?", with the guard's start-up consequence stated (clouds stamped before the pose source's first sample are now dropped and counted: about 6 at 20 Hz with 300 ms of latency, once per node start and after a pose outage over 10 s). Owner's answer: "Publish (Recommended)", so the start-up drop stands. Asked: "Which default should `soundings_queue_depth` have?" Owner's answer: "100, as the field commit (Recommended)". Asked whether to open the follow-up issue (no forward age limit on the latest-transform fallback; eviction gated by the publish interval; backward or future stamp jumps; zero-stamped clouds); owner's answer: "Open it (Recommended)". Opened as 189. Round 3's one suggestion (README "A WARN on every cloud" where it is throttled) is fixed in the first round after CI.
+
+## Integrated Review
+**Status**: complete
+**When**: 2026-11-30 20:32 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Reviews-read**: none
+
+**PR**: #190 at `9164346`
+**Sources**: 2 (Local Review (Pre-Push) @ `7880bbc` (covers 9164346 via bookkeeping), CI rollup). Outside reviewer: none; no hosted review and no conversation comment on the pull request, and Copilot was not requested because it answered today on another of the owner's pull requests that it could not review ("insufficient remaining quota").
+**Cross-source confirmations**: 0
+**CI**: all-pass
+
+CI: `ROS 2 Jazzy (industrial_ci)` passed in 11m22s at 9164346 (run 46552510937), the first Jazzy compile of the merged node, the stale-cloud guard and the field's `test_grid_window.cpp`. Package ctest: `100% tests passed, 0 tests failed out of 54`; summary `2174 tests, 0 errors, 0 failures, 160 skipped`. `test_grid_window` itself ran on Jazzy (ctest `2/54 Test #2: test_grid_window ... Passed 15.81 sec`): `[==========] 21 tests from 3 test suites ran.` (12 GridWindow, 5 GridWindow/GridPublishIntervalFallback, 4 GridWindow/SoundingsQueueDepthFallback), `[  PASSED  ] 21 tests.`, among them `GridWindow.CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain` OK (393 ms) and `GridWindow.PoseArrivingBetweenTheLookupsIsNotMistakenForAnOldCloud` OK (316 ms). So the guard's tests pass on Jazzy, matching the 21 run on Rolling in round 3.
+
+Owner decisions at the publish checkpoint stand (not findings): `soundings_queue_depth` defaults to 100; the start-up drop stands; the follow-up is #189. The one suggestion is still present at the head (`README.md` lines 133-134 read "A WARN on every cloud with a steady ..."); the owner decided it is fixed in the first round after CI.
+
+### Findings
+- [ ] (suggestion, Local Review (Pre-Push) @ `7880bbc`, covers head via bookkeeping) README says "A WARN on every cloud" where the WARN is throttled to one per 5 s two lines later; say "a steady WARN" — `README.md:134`
+
+### False positives
+None.
