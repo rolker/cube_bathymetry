@@ -404,3 +404,53 @@ Pull request #190 (part 1) merged into `jazzy` as `e91433d`; the issue stays ope
 **Plan**: `.agent/work-plans/issue-188/plan.md` at `5ad1473`
 
 Revision for part 2 (field `e73ad6a`, the soundings drop/lag report); part 1 marked delivered (#190, `e91433d`). Trial merge: four keep-both conflicts (CMakeLists test block, node.hpp after `lookupAtOrLatest`, two hunks of `test_grid_window.cpp`, README), no clash with part 1's guard because the field commit only wraps `pingCallback` in a new `soundingsCallback`. Plan adds a follow-up so guard drops (older than tf history, no transform) show per source in the report and trigger WARN, a review checklist for `e73ad6a` (including a likely false WARN for sonars slower than 2 Hz), and the Rolling check of `test_ingest_stats`.
+
+## Plan Review
+**Status**: complete
+**When**: 2026-12-01 08:02 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: ready
+
+**Issue**: #188 — Field import: cube_bathymetry (2026-10-23), grid window, soundings queue, ingest report, publish thread, coverage reset gate and drying rule
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `5ad1473` (part 2 revision)
+**Branch**: `feature/issue-188`
+
+### Evaluation
+
+| Dimension | Verdict | Notes |
+|---|---|---|
+| Scope | Good | One field commit (`e73ad6a`, +1130/-5, 7 files), four conflict resolutions, one small follow-up (drop counters) and one conditional follow-up (stall WARN). Right size for one pull request. |
+| Issue alignment | Good | Part 2 of the owner's five-part split; parts 3 to 5 kept as short notes by design. |
+| File targeting | Good | Trial merge reproduced (`git merge --no-ff --no-commit e73ad6a` in a throwaway worktree, merge base `6f2f48a`): exactly the four conflicting files the plan names; `ingest_stats.h`/`.cpp`/`test_ingest_stats.cpp` new, the library, install and node link lines auto-merge. |
+| Consequences | Needs work | README report text has one claim that is false on the merged tree (finding 4); the follow-up's catch-path drop is missing (finding 2). |
+| Principle alignment | Good | "Test what breaks": tests planned for each follow-up. Serves: "Goals file: none registered for the project. In practice the vessel `grid` collision-avoidance window and coverage scoring (losing soundings silently is what the report ends); design document: none." — acceptable for a project with no goals file. |
+| ADR compliance | Good | ADR-0013 entries, ADR-0002 worktree; nothing else triggered. |
+| ROS conventions | Good | Subscription QoS kept on the merged tree: `create_subscription<PointCloud2>("soundings", rclcpp::SensorDataQoS().keep_last(soundings_queue_depth_), [this](UniquePtr msg, const rclcpp::MessageInfo & info){ soundingsCallback(msg, info); })` (merged `cube_bathymetry_node.hpp:755`); the `MessageInfo` signature does not change QoS. Wall timer for the report, declared once at configure, timer created in `on_activate`, cancelled in `on_deactivate` and `releaseConfiguredEntities`. |
+
+### Conflict resolutions checked (trial merge)
+
+- CMakeLists test block: HEAD's four tests, then the field's two `test_ingest_stats` lines. Correct.
+- `cube_bathymetry_node.hpp`: HEAD's `decidePingTransform` body ends at `return PingTransform::kFound;` with its `}` being the shared one after the markers; the field's block ends at `logIngestReport`'s `if/else` with the same shared `}`. Plan's resolution (add `  }` after HEAD's block) is correct.
+- `test_grid_window.cpp`: hunk 1 identical structure (`return "?";` then shared `}`); hunk 2 two independent test groups. Correct.
+- README: confirmed that the field's `ingest_report_interval` row lands after the guard paragraph in the merge result, and the table ends at the `soundings_queue_depth` row followed by a blank line and the best-effort paragraph. The row must move directly under the `soundings_queue_depth` row (before the blank line). Plan's resolution is correct.
+
+### Findings
+
+1. **[Issue alignment] minor** — The plan says the field commit "does not edit `pingCallback`". It does, at the tail: `e73ad6a` wraps `publishBounded()` and `evictColdTiles()` inside `pingCallback` with `phase_timings_.add("publish"/"evict", ...)` (field hunk `@@ -2720,11 +2842,15 @@`). The conclusion holds (the guard's early returns are untouched and the region auto-merges), but correct the sentence, and note that `callback busy` therefore includes publish and evict time.
+2. **[Consequences] should-fix in the follow-up** — `pingCallback` has three whole-cloud early returns after `soundingsCallback` has counted the cloud as received, not two: `kNone`, `kOlderThanHistory`, and the `catch (const std::exception &)` "Could not read soundings cloud" return (missing field in the cloud). The third loses the whole cloud just as silently in the report. Count it with `recordDropped(source, unreadable)` too. Deliberately NOT counted: the inactive-state return (`soundingsCallback` does not record a sample when inactive, so it is neither received nor dropped: consistent), and the per-point non-finite drops (partial, already a throttled WARN with counts). Say both in the README sentence.
+3. **[Approach] confirmed defect, fix in this pull request** — `IngestStats::record` counts a stall when the system-clock gap between two consecutive soundings callbacks exceeds a fixed `stall_threshold_s_` (0.5 s), and `logIngestReport` WARNs on `report.stalls > 0`. A sonar under 2 Hz (deep-water multibeam), a paused sonar or a gap between survey lines therefore WARNs every window with nothing lost. Note the plan's proposed fix does not fit the code as written: the callback gap is measured across ALL sources on the one subscription, not per source, so "the source's median period" is not the right reference with several boats or sonars. A simpler and exact discriminator is already in the sample: a real executor stall leaves the message that ends the gap waiting in the queue (`callback_ns - received_ns` large), a no-traffic gap does not. Proposed: count a stall only when the gap exceeds the threshold AND that message's queue wait exceeds some fraction of it (fall back to today's rule when `received_ns` is 0), or take stalls out of the WARN condition and WARN on queue wait instead. Same for `stamp_estimated_missing`: a heuristic should not drive WARN on its own where sequence numbers are available (`has_sequence`). This belongs in this pull request: on a vessel a WARN every 30 s that means nothing trains operators to ignore the line whose purpose is to show real loss. Put the choice in the Decision summary for the owner, with the fix implemented as proposed.
+4. **[Consequences] minor** — "nothing when no cloud arrived and nothing was published" (README and the `logIngestReport` comment) is not true on the merged tree: the `catalog` timer is created unconditionally in `on_activate` and wrapped in `timedCallback`, so `phases` is never empty after the first catalog tick and an INFO line prints every window on an idle node. Either accept it and correct the text, or skip the line when `received == 0` and only timer phases ran. Decide and make README match.
+5. **[Approach] note, not blocking** — `recordDropped` turning the report to WARN on tf drops: small and right, and consistent with this repo's AGENTS.md ("silent failures ... are not nits"); it does change when the periodic line is WARN on a vessel (about 6 clouds once per start-up, per part 1), so keep it in the Decision summary as the plan already does, but implement it rather than wait.
+6. **[Verification] minor** — Ping-path cost: "measure it" is enough if it is done concretely. Add a non-asserting measurement to `test_ingest_stats` (ROS-free, runs locally): `record()` 100k samples over 4 sources with full 64-interval windows, report ns/call via `RecordProperty` or stdout, as `test_slope_incidence` already measures its sampler. If it exceeds a few microseconds per call, cache the median per source and refresh it every N samples. The second `get_current_state()` and the GID copy are negligible; do not optimise them.
+
+### Summary
+
+The trial merge reproduces exactly as planned and all four resolutions, including the README row placement, are correct; QoS survives the new callback signature. The plan is ready to implement with three adjustments: count the unreadable-cloud return too, fix the stall WARN with the queue-wait discriminator (the median-period idea does not match a cross-source gap), and make the README's "nothing when idle" claim true or remove it.
+
+### Recommended Actions
+
+- [ ] Correct step 2's "does not edit `pingCallback`" sentence (finding 1).
+- [ ] Add the catch-path `recordDropped(..., unreadable)` and document the deliberately uncounted returns (finding 2).
+- [ ] Implement the stall/heuristic WARN fix with tests and list it in the Decision summary (finding 3).
+- [ ] Resolve the idle-line claim in README and the code comment (finding 4).
+- [ ] Add the `record()` cost measurement to `test_ingest_stats` (finding 6).
