@@ -1549,9 +1549,21 @@ private:
         "last known centre to keep the CA window bounded");
       window = gridsInCaWindow(last_vessel_lat_, last_vessel_lon_);
     } else {
-      RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
-        "No window-centre transform earth <- " << centre_frame << " yet; publishing "
-        "the full resident set as the CA grid (bounded by eviction)");
+      if (!window_frame_.empty()) {
+        // An explicitly set window_frame that has never resolved (a typo, or its
+        // static broadcaster not running) is a configuration error, not a TF gap:
+        // the window it asked for never exists.
+        RCLCPP_ERROR_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+          "window_frame '" << window_frame_ << "' has never resolved (no transform "
+          "earth <- " << window_frame_ << "): the grid window is NOT where it was set. "
+          "Publishing the full resident set as the CA grid, and this continues for as long "
+          "as the frame does not resolve. Check the frame name and that its transform is "
+          "broadcast.");
+      } else {
+        RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+          "No window-centre transform earth <- " << centre_frame << " yet; publishing "
+          "the full resident set as the CA grid (bounded by eviction)");
+      }
       for (const auto & g : geo_map_sheet_->grids()) {
         window.push_back(g);
       }
