@@ -163,14 +163,21 @@ back with the first cloud.
 - **est. missing by stamp gaps**: a heuristic. Header-stamp intervals longer than 1.8 times
   the upper quartile of the source's recent intervals, and the clouds they imply at the mean
   time per cloud, at least one per gap (the mean leaves out intervals over 1.8 times the upper
-  quartile, such as a pause taken in before the period was known). A sonar that paused, or the gap between two survey lines, looks the same, so
-  for a source with sequence numbers (exact) it is printed but does not make the line a WARN.
+  quartile, such as a pause taken in before the period was known). A sonar that paused, or the
+  gap between two survey lines, looks the same, so for a source with sequence numbers (exact)
+  it is printed but does not make the line a WARN.
   What it can tell: a hole in a steady cadence, including a multi-ping or dual-swath sonar's
   short, long, short, long pattern (the long interval is the reference, so a whole lost pair
   shows, a single lost cloud of a pair does not). When half or more of the last 16 intervals
   are gaps, the source has a new cadence (a slower ping rate after a range or mode change, or a
   multi-ping pattern that started later): the period is re-learned (`period re-learned` on the
-  source) after at most 8 false gaps, once. What it cannot tell: a lost cloud from one never
+  source) after at most 8 false gaps, once. A regular pattern whose long interval comes less
+  often is never re-learned: fewer than one of every three intervals (three short and one long,
+  or rarer), or, when the pattern starts after another cadence was learned, fewer than one of
+  every two (two short and one long, or rarer). Each long interval is then a gap (they stay
+  under 8 of the last 16, and a gap is not taken as a period sample, so the upper quartile
+  never reaches them), and a source WITHOUT sequence numbers WARNs every window. The boats'
+  sonars number their clouds (Fast DDS), so there it only prints. What it cannot tell: a lost cloud from one never
   produced; sustained loss of half the clouds or more, which it learns as the cadence; and,
   for about 48 intervals after the ping rate speeds up, a hole shorter than 1.8 old periods.
   Only sequence numbers count those.
