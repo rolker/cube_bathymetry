@@ -336,3 +336,22 @@ Not asked again: the owner answered this at the publish checkpoint, before the p
 ### Notes
 - Re-read the whole stale-cloud paragraph (`README.md:117-141`) against `decidePingTransform` and `pingCallback` (`cube_bathymetry/src/cube_bathymetry_node.hpp:3086-3177`): per-transform decision from tf2's backward exception, one retry of the stamp lookup when the latest common time is after the stamp, drop of a cloud stamped before the first pose, latest-transform fallback kept only for a stamp at or after the latest transform, WARN throttle 5000 ms naming seconds behind, buffer length and dropped count, static chains never dropped. Nothing else in the paragraph is untrue; no further change.
 - README-only change: no build or test run; CI runs after the host's push.
+
+## Local Review
+**Status**: complete
+**When**: 2026-11-30 20:57 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+
+**PR**: #190 at `4a7e336`
+**Depth**: Deep (reason: cold read, cross-model only: codex, per handoff)
+**Must-fix**: 0 | **Suggestions**: 1
+
+Codex ran alone (EXIT=0), given the title, URL and diff only. Its four findings, judged by the lead: three restate known, owner-decided or #189-tracked items and one part of the first is new. CI on `4a7e336`: ROS 2 Jazzy (industrial_ci) pass, 13m10s (run 46555600563). The README sentence from `8abcfa7` matches the code: the drop WARN is `RCLCPP_WARN_STREAM_THROTTLE(..., 5000, ...)` and carries "s before the latest transform".
+
+### Findings
+- [ ] (suggestion) NEW: `grid_publish_interval` also gates `~/tiles` dirty-tile publication (`publishBounded` -> `publishDirtyTiles`) and eviction, but its README row and the configure comment describe only `grid`; say that it sets the `~/tiles` cadence too — `README.md:93`, `cube_bathymetry/src/cube_bathymetry_node.hpp:3351`
+- [x] (known, #189) Codex must-fix 1: eviction gated by the publish interval, up to 86400 s — `cube_bathymetry/src/cube_bathymetry_node.hpp:3351`
+- [x] (known, owner decision) Codex must-fix 2: unresolved explicit `window_frame` projects the full resident set (Codex adds that far-apart tiles make a large dense allocation) — `cube_bathymetry/src/cube_bathymetry_node.hpp:1567`
+- [x] (known, #189) Codex must-fix 3: zero-stamped clouds bypass the guard and the publish cursor — `cube_bathymetry/src/cube_bathymetry_node.hpp:3150`
+- [x] (known, left to owner) Codex suggestion 4: `window_frame`/`grid_publish_interval` writable at runtime but read at configure — `cube_bathymetry/src/cube_bathymetry_node.hpp:428`
