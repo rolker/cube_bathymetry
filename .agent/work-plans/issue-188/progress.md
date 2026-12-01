@@ -613,3 +613,13 @@ Part 2. Round 3 of the pre-push review approved the branch (0 must-fix, 1 sugges
 Asked which level a stall with nothing lost should get; owner's answer: "INFO when nothing was lost". Made by the host before the push in one commit after the review (`warrants_warning()` no longer counts stalls; three tests and the README follow; the round-3 README suggestion about a single lost cloud on a jittery source is in the same commit). Locally on Rolling afterwards: test_ingest_stats 39 passed, test_node_lifecycle 68 passed, ament_cpplint and ament_uncrustify clean on the touched files. This commit has had no review round.
 
 Asked whether to add two items to follow-up issue #189 (report sources and publisher cursors never pruned; `ingest_report_interval` accepts 1 ms); owner's answer: "Add to #189".
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 12:28 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: merge
+**Decision**: proceed
+
+Part 2, pull request #191. CI's Jazzy job passed on the pushed head (55 of 55 test programs; test_ingest_stats 39, test_grid_window 23): the first Jazzy compile of this part. No PR-mode review round was run; `f3ce79c` (a stall that lost nothing is an INFO line) had no review beyond CI, and the owner was told so. Asked: "Merge it?" Owner's answer: "Merge now (Recommended)".
