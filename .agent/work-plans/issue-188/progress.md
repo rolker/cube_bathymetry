@@ -310,3 +310,13 @@ Owner decisions at the publish checkpoint stand (not findings): `soundings_queue
 
 ### False positives
 None.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-11-30 20:42 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: findings
+**Decision**: address
+
+Not asked again: the owner answered this at the publish checkpoint, before the pull request existed. Asked then: "Publish now (push and open the pull request to `jazzy`), with F1 fixed in the first round after CI?" His answer: "Publish (Recommended)". CI has since passed on `9164346` (Jazzy: `test_grid_window` 21 of 21, the package's 54 of 54, 2174 tests in the run with 0 failures). The one open box of the Integrated Review is F1: the README says "A WARN on every cloud" where the WARN is throttled.
