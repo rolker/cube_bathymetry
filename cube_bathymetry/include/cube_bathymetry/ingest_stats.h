@@ -132,14 +132,15 @@ private:
   /// sustained loss of half the messages or more as the source's cadence.
     std::size_t stamp_gaps = 0;
   /// Messages the long intervals imply are missing: sum of
-  /// round(interval / period) - 1 over the gaps. Same caveat.
+  /// round(interval / period) - 1, at least 1, over the gaps. Same caveat.
     std::size_t stamp_estimated_missing = 0;
   /// Times the period was re-learned this window (IngestStats::kRelearnAfterGaps).
     std::size_t period_relearned = 0;
   /// Header stamps that did not advance (duplicate or older stamp).
     std::size_t stamp_not_advancing = 0;
-  /// Mean of the recent header-stamp intervals that were not gaps: the
-  /// expected time per message; 0 until known.
+  /// Mean of the recent header-stamp intervals that were not gaps, leaving out
+  /// any over gap_factor x their upper quartile (a pause taken in before the
+  /// period was known): the expected time per message; 0 until known.
     double period_s = 0.0;
   /// Longest header-stamp interval this window.
     double max_interval_s = 0.0;
@@ -261,6 +262,8 @@ private:
     };
     static double upperQuartile(const std::deque < double > &values);
     static double mean(const std::deque < double > &values);
+    /// Mean of @p values at or under gap_factor x their upper quartile.
+    double period(const std::deque < double > &values) const;
 
     double gap_factor_;
     std::size_t period_window_;

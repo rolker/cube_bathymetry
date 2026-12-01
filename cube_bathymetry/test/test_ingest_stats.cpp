@@ -332,6 +332,34 @@ TEST(IngestStats, JitterBelowTheFactorIsNotAGap)
   EXPECT_LT(s.period_s, 0.12);
 }
 
+// A pause before the period is known (4 clouds, then 60 s) enters the intervals; it
+// must not inflate the period, or a later real hole would be a gap counting no cloud.
+// Two clouds lost within the next 60 intervals: estimated, and a WARN without
+// sequence numbers.
+TEST(IngestStats, PauseBeforeThePeriodIsKnownDoesNotHideALaterHole)
+{
+  cube::IngestStats stats;
+  double t = 0.0;
+  for (int i = 0; i < 4; ++i, t += 0.1) {
+    stats.record(sample("a", t));
+  }
+  t += 60.0 - 0.1;   // the next cloud 60 s after the fourth
+  for (int i = 0; i < 30; ++i, t += 0.1) {
+    stats.record(sample("a", t));
+  }
+  t += 0.2;   // two clouds never arrive
+  for (int i = 0; i < 20; ++i, t += 0.1) {
+    stats.record(sample("a", t));
+  }
+  const auto report = stats.take(kT0 + 70 * kSecond);
+  const auto & a = sourceIn(report, "a");
+  EXPECT_EQ(a.stamp_gaps, 1u);
+  EXPECT_GE(a.stamp_estimated_missing, 2u);
+  EXPECT_NEAR(a.period_s, 0.1, 1e-9) << "the pause must not print as the period";
+  EXPECT_FALSE(a.has_sequence);
+  EXPECT_TRUE(report.warrants_warning());
+}
+
 // Until enough intervals are seen there is no period, so no gap can be claimed.
 TEST(IngestStats, NoGapBeforeThePeriodIsKnown)
 {

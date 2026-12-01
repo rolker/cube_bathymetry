@@ -147,6 +147,23 @@ double IngestStats::mean(const std::deque<double> & values)
   return sum / static_cast<double>(values.size());
 }
 
+double IngestStats::period(const std::deque<double> & values) const
+{
+  // The mean of the intervals at or under gap_factor x the upper quartile: an
+  // outlier that entered the intervals before the period was known (a pause),
+  // or through a re-learn, would otherwise inflate it and hide later gaps.
+  const double limit = gap_factor_ * upperQuartile(values);
+  double sum = 0.0;
+  std::size_t n = 0;
+  for (double v : values) {
+    if (v <= limit) {
+      sum += v;
+      ++n;
+    }
+  }
+  return n == 0 ? mean(values) : sum / static_cast<double>(n);
+}
+
 void IngestStats::record(const IngestSample & sample)
 {
   if (window_start_ns_ == 0) {
@@ -206,7 +223,8 @@ void IngestStats::record(const IngestSample & sample)
 
   // Heuristic gap detection from header stamps: an interval longer than
   // gap_factor x the upper quartile of the recent intervals is a gap, and the
-  // clouds it implies are counted against the mean interval.
+  // clouds it implies are counted against the period (period()), at least one
+  // per gap.
   if (state.have_stamp) {
     const double interval = sample.stamp_s - state.last_stamp_s;
     if (!(interval > 0.0)) {
@@ -218,10 +236,8 @@ void IngestStats::record(const IngestSample & sample)
       if (known && interval > gap_factor_ * upperQuartile(state.intervals)) {
         is_gap = true;
         ++w.stamp_gaps;
-        const double ratio = std::round(interval / mean(state.intervals));
-        if (ratio > 1.0) {
-          w.stamp_estimated_missing += static_cast<std::size_t>(ratio) - 1;
-        }
+        const double ratio = std::round(interval / period(state.intervals));
+        w.stamp_estimated_missing += static_cast<std::size_t>(std::max(ratio, 2.0)) - 1;
       }
       // A gap is not a period sample: one outage must not drag the period up
       // and hide the next one.
@@ -308,7 +324,7 @@ IngestReport IngestStats::take(std::int64_t now_ns)
     SourceState & state = entry.second;
     SourceReport w = state.window;
     w.source = entry.first;
-    w.period_s = state.intervals.size() >= min_intervals_ ? mean(state.intervals) : 0.0;
+    w.period_s = state.intervals.size() >= min_intervals_ ? period(state.intervals) : 0.0;
     report.sources.push_back(std::move(w));
     state.window = SourceReport{};
   }

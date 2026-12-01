@@ -162,7 +162,8 @@ back with the first cloud.
   count), and clouds that arrive while the node is not `active` (not recorded at all).
 - **est. missing by stamp gaps**: a heuristic. Header-stamp intervals longer than 1.8 times
   the upper quartile of the source's recent intervals, and the clouds they imply at the mean
-  time per cloud. A sonar that paused, or the gap between two survey lines, looks the same, so
+  time per cloud, at least one per gap (the mean leaves out intervals over 1.8 times the upper
+  quartile, such as a pause taken in before the period was known). A sonar that paused, or the gap between two survey lines, looks the same, so
   for a source with sequence numbers (exact) it is printed but does not make the line a WARN.
   What it can tell: a hole in a steady cadence, including a multi-ping or dual-swath sonar's
   short, long, short, long pattern (the long interval is the reference, so a whole lost pair
