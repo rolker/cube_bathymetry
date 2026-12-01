@@ -556,6 +556,15 @@ TEST_F(GridWindow, CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain)
     CubeBathymetryTestAccess::addTransform(*node_, edge("dyn_odom", "dyn_base", t));
   }
   CubeBathymetryTestAccess::addTransform(*node_, edge("dyn_base", "dyn_sonar", 0.0), true);
+  // A second static mount, at site B, so a cloud through it lands on tiles the
+  // dyn_sonar clouds never touch.
+  auto mount_b = edge("dyn_base", "dyn_sonar_b", 0.0);
+  const auto a = ecefAt(kLat, kLonA, 0.0);
+  const auto b = ecefAt(kLat, kLonB, 0.0);
+  mount_b.transform.translation.x = b.x() - a.x();
+  mount_b.transform.translation.y = b.y() - a.y();
+  mount_b.transform.translation.z = b.z() - a.z();
+  CubeBathymetryTestAccess::addTransform(*node_, mount_b, true);
 
   deliver("dyn_sonar", kLonA, 1007.0);  // before dyn_base's oldest (1010)
   EXPECT_EQ(droppedOld(), 1u);
@@ -566,8 +575,9 @@ TEST_F(GridWindow, CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain)
   const std::size_t inside = residentTiles();
   EXPECT_GT(inside, 0u) << "a cloud inside every transform's history is ingested";
 
-  deliver("dyn_sonar", kLonA, 1018.0);  // after dyn_odom's newest: forward, fallback kept
+  deliver("dyn_sonar_b", kLonB, 1018.0);  // after dyn_odom's newest: forward, fallback kept
   EXPECT_EQ(droppedOld(), 1u) << "a newer cloud keeps the latest-transform fallback";
+  EXPECT_GT(residentTiles(), inside) << "the newer cloud is ingested, on B's untouched tiles";
 }
 
 // The race between lookupForPing's two lookups, replayed deterministically: the
