@@ -235,3 +235,30 @@ Cross-model items judged not findings: eviction gated by grid_publish_interval a
 Start-up consequence for the owner (publish checkpoint): clouds stamped before the pose source's first sample but processed after it arrives are now dropped and counted, where the old code placed them with the first pose; in practice the few clouds in flight within the first fix's delivery latency (about 6 at 20 Hz and 300 ms), once per node start and again after any pose outage longer than 10 s.
 
 Note: cross-model left untracked review-gemini-*.md and review-codex-*.md in this folder.
+
+## Implementation
+**Status**: complete
+**When**: 2026-11-30 20:04 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `f6d3e22`
+**Addressed**: Local Review (Pre-Push) at `b13afb0` (2026-11-30 19:36 -05:00)
+**Commits**: 4ccd630, 5f1823d, 98749c2, f6d3e22
+
+### Actions
+- [x] (must-fix) race between the two lookups — `cube_bathymetry/src/cube_bathymetry_node.hpp` lookupForPing / decidePingTransform, `README.md`, `cube_bathymetry/test/test_grid_window.cpp` (4ccd630). The decision is factored into a static template `decidePingTransform(lookup, stamp, out, behind_s)` (lookup(false) at the stamp, lookup(true) at `tf2::TimePointZero`); lookupForPing passes a lambda over `tf_buffer_`. When the first failure was not `tf2::BackwardExtrapolationException` and the latest common time C is after the stamp, the lookup at the stamp is retried once. Retry succeeds: that transform (at the cloud's own stamp) is used, kFound. Retry throws backward: dropped (stamp before an edge's oldest sample). Retry throws anything else (an edge still holding one sample, now after the stamp: NoData; buffer cleared meanwhile): the existing rule, dropped, since C is after the stamp. The latest transform is held in its own variable and copied to `out` only on the C-before-stamp fallback, so `out` is written only on kFound: no path returns a transform from the wrong time. New test `PoseArrivingBetweenTheLookupsIsNotMistakenForAnOldCloud` drives the real node tf buffer through a lookup that adds the newer sample right after the first lookup fails (the race's interleaving, deterministically): found, 3 lookups, `out` stamped at the cloud's stamp; plus backward-first (dropped, no retry, 2 lookups) and one sample after the stamp (retry fails, dropped, 3 lookups). It proves the decision under that interleaving with tf2's real exceptions; it does not exercise the listener thread itself or prove anything about tf2_ros::Buffer's locking (each lookup is atomic in tf2; a sample landing between C and the retry only makes the retry succeed, and one landing after a C-before-stamp result leaves the previous behaviour, the latest transform).
+- [x] (suggestion) mixed-chain 1018 s cloud must be ingested — `cube_bathymetry/test/test_grid_window.cpp` (98749c2): it goes through a second static mount at site B and must raise the resident tile count above the earlier clouds'.
+- [x] (suggestion) zero-stamped cloud — `cube_bathymetry/src/cube_bathymetry_node.hpp` (deferred: pre-existing (the old lookupAtOrLatest did the same); added to the drafted follow-up issue text below, not opened (host decides)) (f6d3e22)
+
+### Proposed follow-up issue (not opened)
+Title: cube_bathymetry: stale-pose and stamp-cursor edge cases on the ping path
+1. The latest-transform fallback has no forward age limit: a stopped pose source places every new cloud (and freezes the `grid` window) at the last pose indefinitely. Proposed: a forward age limit (parameter) beyond which the cloud is dropped and counted like the old-cloud guard.
+2. Eviction is gated by `grid_publish_interval` (evictColdTiles runs only when a publish is due); the validator accepts up to 86400 s, which suspends the RAM bound of ADR-0001/#70. Proposed: run eviction on its own cadence, or cap the interval.
+3. `grid_publish_interval` compares message stamps against `last_grid_publish_time_`: a backward stamp jump (bag replay loop, sim clock restart) stops publish and eviction until stamps catch up, and a future-stamped cloud pins the cursor ahead the same way. A naive fix (reset on any backward step) is wrong for a multi-vessel node whose clocks differ.
+4. A zero-stamped cloud: stamp 0 equals `tf2::TimePointZero`, so lookupForPing's first lookup returns the latest transform and the cloud is placed at the latest pose, whatever its real time; and while the cursor is 0 (`last_grid_publish_time_.nanoseconds() == 0`) every zero-stamped cloud bypasses the publish throttle (it publishes and sets the cursor to 0 again). Proposed: drop and count a zero-stamped cloud.
+
+### Checks (Rolling, not a gate; Jazzy CI is)
+- `make -j4 cube_bathymetry_node test_node_lifecycle` in sensors_ws/build/cube_bathymetry: built; `test_node_lifecycle`: `[  PASSED  ] 68 tests.`
+- Scratch copy of test_grid_window.cpp with the one-line Rolling fix `(*helper_)`, compiled from the build's flags, `ROS_DOMAIN_ID=87`, never committed and deleted: `[==========] 21 tests from 3 test suites ran.` `[  PASSED  ] 21 tests.`
+- Mutations (scratch headers, deleted): retry disabled fails `PoseArrivingBetweenTheLookupsIsNotMistakenForAnOldCloud`; fallback returning kNone fails `CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain` at the new ingest assertion (and `NewerCloudKeepsTheFallbackAndStartUpCloudIsDropped`).
+- ament_uncrustify and ament_cpplint clean on cube_bathymetry_node.hpp and test_grid_window.cpp. Jazzy not compiled here; tf2 names used are unchanged from the previous round (`tf2::BackwardExtrapolationException`, `tf2::ExtrapolationException`, `tf2::TransformException`, `tf2::TimePointZero`, `tf2_ros::Buffer::lookupTransform` with `rclcpp::Time` and `tf2::TimePoint`).
