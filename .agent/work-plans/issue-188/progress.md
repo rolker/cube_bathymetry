@@ -182,3 +182,27 @@ Not findings (deferred/owned by the owner per handoff): eviction tied to the pub
 - [x] (suggestion) A fixed window covered by the budget can still lose tiles to eviction when boats survey outside it (eviction ranks by activity sheet-wide); say so beside the coherence note — `README.md:95` (codex 5)
 - [x] (suggestion) Tests: `StaticWindowFrameFixesTheWindowAndIgnoresTheVessel` can pass on an empty grid at (0,0) (assert non-zero extent or move `demo_survey` off `demo_map`); `StaticChainIsNeverDroppedAsOld` passes by construction (the mixed dynamic-base_link/static-sensor case is untested) — `cube_bathymetry/test/test_grid_window.cpp:338` (gemini 3, adversarial 6)
 - [x] (suggestion) Pre-existing, propose an issue: the latest-transform fallback has no forward age limit, so a stopped pose source places every new cloud (and freezes the window) at the last pose indefinitely — `cube_bathymetry/src/cube_bathymetry_node.hpp:3029` (adversarial 3) (deferred: pre-existing; proposed follow-up issue text in the Implementation entry, not opened (host decides))
+
+## Implementation
+**Status**: complete
+**When**: 2026-11-30 19:29 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `f94ff4e`
+**Addressed**: Local Review (Pre-Push) at `b8df1b3` (2026-11-30 19:17 -05:00)
+**Commits**: 3137fd7, 1b863d3, cdc2613, e20747e, 15d8b13, 4f329a1, f94ff4e
+
+### Actions
+- [x] (must-fix) stale-cloud guard decided per transform — `cube_bathymetry/src/cube_bathymetry_node.hpp` lookupForPing (3137fd7). `tf2::BackwardExtrapolationException` at the stamp: drop. Any other `tf2::ExtrapolationException` (forward, or a one-sample edge: `NoDataForExtrapolationException`): look up at `TimePointZero`; latest common time after the stamp: drop (the failing edge has no sample at or before it); before it: latest-transform fallback as before. Backward on one edge and forward on another is never placed (the lookup at C fails too). Start-up decided: a cloud before the first pose sample is dropped (tf2 cannot tell pruned from never received; neither has a pose); one count, the WARN names both causes; existing start-up test renamed `NewerCloudKeepsTheFallbackAndStartUpCloudIsDropped` and now expects the drop. New tests `SinglePoseSampleDecidesBySide`, `CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain` (lagging dynamic earth->dyn_odom, current dyn_odom->dyn_base, static dyn_base->dyn_sonar). Doc comment and README paragraph rewritten. Verified on geometry2 `jazzy` (read-only): tf2 cache.cpp findClosest, buffer_core.cpp walkToTopParent/lookupTransform/getLatestCommonTime, static_cache.cpp, exceptions.hpp, tf2_ros buffer.cpp; `rolling` branch and Rolling's installed tf2/exceptions.hpp the same.
+- [x] (suggestion) WARN names clock skew between sonar and pose hosts — `cube_bathymetry/src/cube_bathymetry_node.hpp`, `README.md` (1b863d3)
+- [x] (suggestion) unresolved explicit `window_frame`: distinct ERROR (5 s throttle) saying the full resident set is published until it resolves; published content unchanged — `cube_bathymetry/src/cube_bathymetry_node.hpp` publishCaGrid, `README.md` (cdc2613)
+- [x] (suggestion) README publish bound restated as a cadence in message stamps with its conditions — `README.md` (e20747e)
+- [x] (suggestion) README: a covered fixed window can still lose tiles to eviction — `README.md` (15d8b13)
+- [x] (suggestion) tests: fixed-window grid must have non-zero extent; mixed dynamic/static chain covered by the new two-edge test — `cube_bathymetry/test/test_grid_window.cpp` (4f329a1)
+- [x] (suggestion) forward age limit on the latest fallback — `cube_bathymetry/src/cube_bathymetry_node.hpp` (deferred: pre-existing; follow-up issue text proposed to the host, with the eviction-gated-by-publish and stamp-jump items, not opened) (f94ff4e)
+
+### Checks (Rolling, not a gate; Jazzy CI is)
+- `make -j4 cube_bathymetry_node test_node_lifecycle` in sensors_ws/build/cube_bathymetry: built; `test_node_lifecycle`: `[  PASSED  ] 68 tests.`
+- Scratch copy of test_grid_window.cpp with the one-line Rolling fix `(*helper_)`, compiled from the build's compile/link commands, never committed and deleted: `[==========] 20 tests from 3 test suites ran.` `[  PASSED  ] 20 tests.`
+- Mutation restoring the old rule (no Backward catch, drop only at >= cache length): `NewerCloudKeepsTheFallbackAndStartUpCloudIsDropped`, `SinglePoseSampleDecidesBySide` and `CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain` FAIL; scratch header deleted.
+- ament_uncrustify and ament_cpplint clean on both changed source files.
