@@ -222,8 +222,11 @@ window's last cloud): an idle node is silent, and the line comes back with the f
   the worker, one sum per cycle); `evict`; and the
   `save`, `catalog`, `refresh_drain` and `disk_serve` timers. On the publish worker (or
   inline, with `publish_thread` false): `ca_build_send` (project, fill, convert and send
-  `grid`), `tiles_build_send` (the `~/tiles` GridMaps) and `worker_wait` (hand-off to start).
-  Counters: `grid_jobs_merged` (a cycle folded into one still waiting) and
+  `grid`) and `tiles_build_send` (the `~/tiles` GridMaps). With the worker only:
+  `worker_wait` (from the cycle's first hand-off to the start of the job that carries it;
+  inline there is no hand-off and it is not recorded).
+  Counters: `grid_jobs_merged` (a cycle folded into one still waiting; a cycle's `~/tiles`
+  part joining its own `grid` part is not counted) and
   `grid_jobs_dropped` (a waiting cycle dropped by a reset).
   `callback busy` includes `publish` and `evict`, which run at the end of the soundings
   callback; with the worker the worker's phases do not add to it, inline they are part of
