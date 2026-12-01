@@ -796,3 +796,13 @@ Part 3 (field commit `7913170` + `7db10a1`, `aac50f1`, `ce68269`, `d01b147`, `68
 - Rolling, build dir first on `LD_LIBRARY_PATH`: `make -j4 cube_bathymetry_node test_node_lifecycle test_ingest_stats test_publish_worker`; `test_ingest_stats` 40 passed, `ROS_DOMAIN_ID=87 test_node_lifecycle` 68 passed, `test_publish_worker` 10 passed; `test_grid_window` with the temporary `(*helper_)` change (reverted, `git status` clean) at `ROS_DOMAIN_ID=88`: 33 passed, all PublishThread/PublishInFlight included.
 - cppcheck (warning, performance) on the changed C++ files: clean.
 - Not run: ThreadSanitizer (not re-run; implementer's run relied on), Jazzy build, uncrustify/cpplint.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 13:57 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: address
+
+Part 3. Round 1 of part 3's pre-push review approved the branch (0 must-fix, 8 suggestions). Asked whether to fix, before publishing, that the collision-avoidance `grid` is now sent only after the cycle's coverage-tiles push (suggestion 1). Owner's answer: "Fix it and the test gaps, then publish (Recommended)". So: one fix pass for suggestions 1 (grid dispatched right after it is built), 2, 3, 4 (tests that cannot fail) and 8 (README line); suggestions 5, 6, 7 become issue text for #189; then one re-review of that pass and the publish.
