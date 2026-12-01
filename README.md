@@ -77,6 +77,69 @@ distance from its map origin and `R` the earth radius: about 8 cm at 1 km, 0.3 m
 2 km and 2 m at 5 km. Fine near the first fix, wrong at long range; a consumer that
 needs better must bound `d` or model the surface.
 
+## The `grid` window (`cube_bathymetry_node`)
+
+`grid` is not the whole sheet. It is a window of resident tiles around a centre,
+projected into `map_frame` at publish time (`publishCaGrid`). The message's extent
+is the bounding box of the finite cells of the selected tiles (`geoGridsToGridMap`),
+so an empty area costs nothing and a surveyed one costs its cells (`elevation` and
+`uncertainty`, 4 bytes each per cell).
+
+| Parameter | Type / default | When read | What it does |
+|---|---|---|---|
+| `ca_window_radius_m` | double, **`200.0`** | configure | Tiles whose centre is within this of the window centre, plus one tile span of margin, are projected (ADR-0001). |
+| `base_link_frame` | string, **`base_link`** | configure | The vessel frame the window is centred on (`earth <- base_link_frame`), unless `window_frame` is set. |
+| `window_frame` | string, **empty** | configure | When set, the window is centred on this frame instead (same lookup and fallbacks: the last known centre through a TF gap, the full resident set before the first fix). A set frame that never resolves (a typo, or its broadcaster not running) keeps publishing the full resident set, with an ERROR every 5 s that says so. A **static** frame gives a **fixed** window: one node fusing several vessels' soundings (the four-boat demo) publishes the whole area from a frame at its centre, with `ca_window_radius_m` covering it, instead of following one hull. Empty keeps the vessel-centred window. |
+| `grid_publish_interval` | double seconds, **`5.0`** (was a constant) | configure; a non-finite, non-positive, sub-millisecond or huge value falls back to the default with a WARN, and `ros2 param get` shows the value in use | Least time, in message stamps, between two `grid` publishes. The publish is driven by the soundings stream, not a timer: the first cloud folded in whose stamp is more than the interval after the last publish's stamp publishes. So `grid` publishes at a cadence, in message stamps, of the interval plus at most one ping period (0.5 s plus 0.05 s at 20 Hz pings for the demo), **only while** clouds keep arriving (no cloud, no publish: the last window stays the latest), each due publish succeeds (one skipped for a TF miss still advances the stamp, so the next comes an interval later) and stamps increase (a cloud stamped in the future, or a jump backward, stops publishing until stamps pass the last publish's again). |
+
+The coherence WARN on `max_resident_tiles` applies to the window around either
+centre: the budget must cover the tiles of radius plus one span, or a window tile
+can be evicted (only with a `draft_dir`; without one tiles stay resident). Covering the
+window is not enough on its own for a fixed window: eviction ranks tiles by activity across
+the whole sheet, so boats surveying outside the window can still push the window's own
+quieter tiles out of RAM.
+
+**Do not set `window_frame` on a node whose `grid` feeds collision avoidance for one
+hull.** The window then stays on that frame while the hull leaves it, and nothing warns:
+a valid frame is a valid setting. `configure` logs the centre in use
+(`grid window: 200 m around base_link (base_link_frame: follows the vessel), ...`);
+check that line in a vessel's launch log.
+
+## Soundings ingest (`cube_bathymetry_node`)
+
+| Parameter | Type / default | When read | What it does |
+|---|---|---|---|
+| `soundings_queue_depth` | int, **`100`** (was SensorDataQoS's 5) | configure; `read_only`; outside `[1, 10000]` falls back to the default with a WARN | Depth of the `soundings` subscription queue (`KEEP_LAST`, **best effort**). Clouds that arrive while the node's executor is busy wait here; once it is full the oldest is overwritten, silently. 100 is 2 to 5 s of one 20 to 50 Hz sonar. The four-boat demo (~35 clouds/s into one node) sets 200, about 5.7 s. |
+
+The subscription stays best effort on purpose: `detections_to_pointcloud` publishes best
+effort (`SensorDataQoS`), and a reliable reader does not match a best-effort writer at all.
+
+**A cloud older than the transform history is dropped, not misplaced.** Each cloud is
+placed with `earth <- frame` at its own stamp; when that lookup extrapolates, the node
+uses the latest transform instead (a pose source slower than the sonar, #36). That
+fallback is kept only for a stamp **newer** than the latest transform. A cloud stamped
+**before the oldest sample** that any dynamic transform in its chain still holds has no
+pose: tf2 keeps each transform for the buffer's length (tf2's default, 10 s) behind that
+transform's own newest sample, so with transforms at different rates a cloud can be
+outside one transform's history while still inside another's. The node decides per
+transform (tf2 reports which side the stamp missed), not from the age against the latest
+common time. A pose sample that the tf listener adds while a cloud is being decided
+(the stamp was newer than the pose a moment ago and is inside the history now) is not
+mistaken for an old cloud: the lookup at the stamp is tried once more and used if it
+succeeds. Such a cloud waited too long (a deep queue behind a long stall), or predates
+the first pose received at start-up (tf2 cannot tell the two apart; neither has a pose).
+**Clock skew** gives the same result: if the sonar host's clock runs behind the pose
+host's by more than the buffer's length, every cloud is stamped before the pose history
+and every cloud is dropped, where the old fallback placed them with the latest pose. A
+steady WARN with a constant "s before the latest transform" points at time sync.
+The latest pose would put it where the vessel is now, with today's heading and attitude,
+and those soundings would stay in the sheet, the draft store and `grid` until a reset, so
+it is **dropped and counted**: a WARN, throttled to one per 5 s, names how far behind the
+latest transform the cloud was, the buffer's length and the number dropped since the node
+started. At start-up this drops only the clouds stamped before the pose source's first
+sample. A chain of static transforms never extrapolates, so it is never dropped; a static
+sensor mount under a dynamic vessel pose is decided by the vessel pose.
+
 ## Starting a fresh sheet without restarting
 
 A running node can start a new live session in two ways, and
@@ -139,8 +202,8 @@ starts a new sheet and tile catalog and clears the evicted-tile markers, the dis
 queue, the refresh tracker, the saving ledger and the publish cursor. Publishers,
 subscriptions, timers and parameters are not touched. The prime is a whole-store disk read
 that **blocks the node's executor while it runs**, with the node active (a `configure` does
-not): pings that arrive meanwhile are dropped once five are queued (the subscription is
-best-effort, depth 5). That is one reason not to reset underway. Two more: a reset while
+not): pings that arrive meanwhile are dropped once `soundings_queue_depth` are queued (the
+subscription is best-effort, default depth 100). That is one reason not to reset underway. Two more: a reset while
 the node is `active` makes the next collision-avoidance `grid` window hold only the new
 session's cells, and unknown cells in the window are `NaN`, which the costmap treats as
 lethal (`unsurveyed_is_lethal`) around the vessel; and the **peak RAM** is the old sheet, plus

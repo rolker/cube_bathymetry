@@ -1,0 +1,662 @@
+// Copyright 2026 Center for Coastal and Ocean Mapping & NOAA-UNH Joint
+// Hydrographic Center, University of New Hampshire
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+
+// The `grid` window of cube_bathymetry_node: `window_frame` (a fixed window for a
+// node that fuses several vessels' soundings) and `grid_publish_interval`, plus the
+// soundings subscription's `soundings_queue_depth`.
+//
+// The node is driven through its ping callback with clouds in a static sensor
+// frame whose earth transform is published on /tf_static, and watched through a
+// real `grid` subscriber spun by the same executor. The map frame is a static
+// frame at site A with the identity rotation, so a published grid's position is
+// the ECEF offset of its data from A: thousands of metres for data at site B
+// (3 km east), near zero for data at A.
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "geometry_msgs/msg/transform_stamped.hpp"
+#include "grid_map_msgs/msg/grid_map.hpp"
+#include "lifecycle_msgs/msg/state.hpp"
+#include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/point_cloud2.hpp"
+#include "sensor_msgs/point_cloud2_iterator.hpp"
+#include "tf2_ros/static_transform_broadcaster.h"
+
+#include "cube_bathymetry_node.hpp"
+#include "marine_autonomy/gz4d_geo.h"
+
+// Friend of CubeBathymetry (declared in the node header).
+struct CubeBathymetryTestAccess
+{
+  static void deliverPing(CubeBathymetry & n, sensor_msgs::msg::PointCloud2::UniquePtr & msg)
+  {
+    n.pingCallback(msg);
+  }
+  static double gridPublishInterval(const CubeBathymetry & n)
+  {
+    return n.grid_publish_interval_s_;
+  }
+  static const std::string & windowCentreFrame(const CubeBathymetry & n)
+  {
+    return n.windowCentreFrame();
+  }
+  static rclcpp::QoS soundingsQos(const CubeBathymetry & n)
+  {
+    return n.ping_subscription_->get_actual_qos();
+  }
+  // Put a (dynamic) transform straight into the node's tf buffer, as its
+  // listener would, without DDS timing.
+  static void addTransform(
+    CubeBathymetry & n, const geometry_msgs::msg::TransformStamped & t,
+    bool is_static = false)
+  {
+    n.tf_buffer_->setTransform(t, "test_grid_window", is_static);
+  }
+  static std::uint64_t pingsDroppedOlderThanTfHistory(const CubeBathymetry & n)
+  {
+    return n.pings_dropped_older_than_tf_history_;
+  }
+  static tf2_ros::Buffer & tfBuffer(CubeBathymetry & n)
+  {
+    return *n.tf_buffer_;
+  }
+  // lookupForPing's decision with a test-supplied lookup; "found", "older" or "none".
+  template<typename Lookup>
+  static std::string decidePingTransform(
+    Lookup && lookup, const rclcpp::Time & stamp, geometry_msgs::msg::TransformStamped & out)
+  {
+    double behind_s = 0.0;
+    switch (CubeBathymetry::decidePingTransform(lookup, stamp, out, behind_s)) {
+      case CubeBathymetry::PingTransform::kFound: return "found";
+      case CubeBathymetry::PingTransform::kOlderThanHistory: return "older";
+      case CubeBathymetry::PingTransform::kNone: return "none";
+    }
+    return "?";
+  }
+};
+
+namespace
+{
+
+using lifecycle_msgs::msg::State;
+
+constexpr double kLat = 43.07;
+constexpr double kLonA = -70.76;   // site A: the map frame and the window frame
+constexpr double kLonB = -70.72;   // site B: 3.3 km east of A
+constexpr double kLonC = -70.70;   // site C: where the vessel moves to
+constexpr double kDepth = -10.0;   // ellipsoid height of the seabed, m
+
+gz4d::GeoPointECEF ecefAt(double lat, double lon, double height)
+{
+  return gz4d::GeoPointECEF(gz4d::GeoPointLatLongDegrees(lat, lon, height));
+}
+
+// earth -> frame: the frame's origin at (lat, lon, 0), identity rotation.
+geometry_msgs::msg::TransformStamped frameAt(const std::string & frame, double lat, double lon)
+{
+  geometry_msgs::msg::TransformStamped t;
+  t.header.frame_id = "earth";
+  t.child_frame_id = frame;
+  const auto e = ecefAt(lat, lon, 0.0);
+  t.transform.translation.x = e.x();
+  t.transform.translation.y = e.y();
+  t.transform.translation.z = e.z();
+  t.transform.rotation.w = 1.0;
+  return t;
+}
+
+// A survey patch at (lat, lon) in `frame` (whose origin is at (lat, lon, 0)):
+// 3 x 3 cell centres repeated 25 times so CUBE settles a hypothesis per cell.
+sensor_msgs::msg::PointCloud2::UniquePtr patchCloud(
+  const std::string & frame, double lat, double lon, double stamp_s)
+{
+  auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+  msg->header.frame_id = frame;
+  msg->header.stamp = rclcpp::Time(static_cast<int64_t>(stamp_s * 1e9), RCL_SYSTEM_TIME);
+  sensor_msgs::PointCloud2Modifier modifier(*msg);
+  modifier.setPointCloud2Fields(
+    5,
+    "x", 1, sensor_msgs::msg::PointField::FLOAT32,
+    "y", 1, sensor_msgs::msg::PointField::FLOAT32,
+    "z", 1, sensor_msgs::msg::PointField::FLOAT32,
+    "vertical_uncertainty", 1, sensor_msgs::msg::PointField::FLOAT32,
+    "horizontal_uncertainty", 1, sensor_msgs::msg::PointField::FLOAT32);
+  modifier.resize(25 * 9);
+  sensor_msgs::PointCloud2Iterator<float> ix(*msg, "x"), iy(*msg, "y"), iz(*msg, "z");
+  sensor_msgs::PointCloud2Iterator<float> ivu(*msg, "vertical_uncertainty");
+  sensor_msgs::PointCloud2Iterator<float> ihu(*msg, "horizontal_uncertainty");
+  const auto origin = ecefAt(lat, lon, 0.0);
+  for (int rep = 0; rep < 25; ++rep) {
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        const auto p = ecefAt(lat + r * 1.2e-5, lon + c * 1.6e-5, kDepth);
+        *ix = static_cast<float>(p.x() - origin.x());
+        *iy = static_cast<float>(p.y() - origin.y());
+        *iz = static_cast<float>(p.z() - origin.z());
+        *ivu = 0.5f;
+        *ihu = 0.1f;
+        ++ix; ++iy; ++iz; ++ivu; ++ihu;
+      }
+    }
+  }
+  msg->height = 1;
+  msg->width = 25 * 9;
+  msg->is_dense = true;
+  return msg;
+}
+
+// Where a grid holding data at (lat, lon) is expected: the ECEF offset of that
+// point from the map origin (site A), x and y, since the map frame is the earth
+// frame translated to A with no rotation.
+void expectedXY(double lat, double lon, double & x, double & y)
+{
+  const auto a = ecefAt(kLat, kLonA, 0.0);
+  const auto p = ecefAt(lat, lon, 0.0);
+  x = p.x() - a.x();
+  y = p.y() - a.y();
+}
+
+class GridWindow : public ::testing::Test
+{
+public:
+  static void SetUpTestSuite()
+  {
+    if (!rclcpp::ok()) {
+      rclcpp::init(0, nullptr);
+    }
+  }
+  static void TearDownTestSuite()
+  {
+    rclcpp::shutdown();
+  }
+
+  void SetUp() override
+  {
+    helper_ = std::make_shared<rclcpp::Node>("grid_window_helper_" + std::to_string(counter()++));
+    broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(helper_);
+    grid_sub_ = helper_->create_subscription<grid_map_msgs::msg::GridMap>(
+      "/grid", rclcpp::QoS(10).reliable(),
+      [this](grid_map_msgs::msg::GridMap::ConstSharedPtr msg) {grids_.push_back(msg);});
+    exe_.add_node(helper_);
+  }
+
+  void TearDown() override
+  {
+    if (node_) {
+      if (node_->get_current_state().id() == State::PRIMARY_STATE_ACTIVE) {
+        node_->deactivate();
+      }
+      if (node_->get_current_state().id() == State::PRIMARY_STATE_INACTIVE) {
+        node_->cleanup();
+      }
+      exe_.remove_node(node_->get_node_base_interface());
+      node_.reset();
+    }
+    exe_.remove_node(helper_);
+  }
+
+  // The TF tree every case needs: sensors at A and B, the vessel at B, the window
+  // frame and the map frame at A.
+  void publishFrames(double vessel_lon = kLonB)
+  {
+    std::vector<geometry_msgs::msg::TransformStamped> frames = {
+      frameAt("sensor_a", kLat, kLonA),
+      frameAt("sensor_b", kLat, kLonB),
+      frameAt("base_link", kLat, vessel_lon),
+      frameAt("demo_survey", kLat, kLonA),
+      frameAt("demo_map", kLat, kLonA),
+    };
+    for (auto & f : frames) {
+      f.header.stamp = helper_->now();
+    }
+    broadcaster_->sendTransform(frames);
+  }
+
+  void startNode(std::vector<rclcpp::Parameter> params)
+  {
+    params.emplace_back("map_frame", std::string("demo_map"));
+    params.emplace_back("cell_size", 1.0);
+    node_ = std::make_shared<CubeBathymetry>(
+      rclcpp::NodeOptions().parameter_overrides(params));
+    exe_.add_node(node_->get_node_base_interface());
+    ASSERT_EQ(node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+    ASSERT_EQ(node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+    // Let the listener receive the static frames before the first ping.
+    spin(std::chrono::milliseconds(300));
+  }
+
+  void spin(std::chrono::milliseconds limit)
+  {
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < end) {
+      exe_.spin_some(std::chrono::milliseconds(10));
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+
+  // Deliver a cloud and spin until the grid count grows or 2 s pass.
+  void ping(const std::string & frame, double lon, double stamp_s)
+  {
+    auto cloud = patchCloud(frame, kLat, lon, stamp_s);
+    CubeBathymetryTestAccess::deliverPing(*node_, cloud);
+    const auto before = grids_.size();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < end && grids_.size() == before) {
+      exe_.spin_some(std::chrono::milliseconds(10));
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+
+  // A dynamic earth -> frame at (kLat, lon), one sample per second from first_s to
+  // last_s, put into the node's tf buffer. tf2's default 10 s cache prunes every
+  // sample more than 10 s before the newest one.
+  void feedDynamicPose(const std::string & frame, double lon, double first_s, double last_s)
+  {
+    for (double t = first_s; t <= last_s + 1e-6; t += 1.0) {
+      auto tf = frameAt(frame, kLat, lon);
+      tf.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), RCL_SYSTEM_TIME);
+      CubeBathymetryTestAccess::addTransform(*node_, tf);
+    }
+  }
+
+  // Deliver a cloud through the ping callback without waiting for a grid.
+  void deliver(const std::string & frame, double lon, double stamp_s)
+  {
+    auto cloud = patchCloud(frame, kLat, lon, stamp_s);
+    CubeBathymetryTestAccess::deliverPing(*node_, cloud);
+  }
+
+  std::size_t residentTiles() const
+  {
+    return node_->sheet()->grids().size();
+  }
+
+  std::uint64_t droppedOld() const
+  {
+    return CubeBathymetryTestAccess::pingsDroppedOlderThanTfHistory(*node_);
+  }
+
+  // Centre of the latest grid, in the map frame.
+  void latestPosition(double & x, double & y) const
+  {
+    ASSERT_FALSE(grids_.empty());
+    x = grids_.back()->info.pose.position.x;
+    y = grids_.back()->info.pose.position.y;
+  }
+
+  static int & counter()
+  {
+    static int n = 0;
+    return n;
+  }
+
+  std::shared_ptr<rclcpp::Node> helper_;
+  std::shared_ptr<tf2_ros::StaticTransformBroadcaster> broadcaster_;
+  rclcpp::Subscription<grid_map_msgs::msg::GridMap>::SharedPtr grid_sub_;
+  std::vector<grid_map_msgs::msg::GridMap::ConstSharedPtr> grids_;
+  rclcpp::executors::SingleThreadedExecutor exe_;
+  std::shared_ptr<CubeBathymetry> node_;
+};
+
+double distance(double x0, double y0, double x1, double y1)
+{
+  return std::hypot(x1 - x0, y1 - y0);
+}
+
+}  // namespace
+
+// Defaults: the window follows base_link. With data at A and B and the vessel at
+// B, the published grid holds B's tiles only (A is 3 km away, outside the 200 m
+// window plus one tile span).
+TEST_F(GridWindow, EmptyWindowFrameKeepsTheVesselCentredWindow)
+{
+  publishFrames();
+  startNode({});
+  EXPECT_EQ(CubeBathymetryTestAccess::windowCentreFrame(*node_), "base_link");
+
+  ping("sensor_a", kLonA, 10.0);      // first cloud: publishes (window: B's tiles, none yet)
+  ping("sensor_b", kLonB, 20.0);      // beyond the 5 s default interval: publishes
+  ASSERT_FALSE(grids_.empty());
+  double x = 0.0, y = 0.0, bx = 0.0, by = 0.0;
+  latestPosition(x, y);
+  expectedXY(kLat, kLonB, bx, by);
+  EXPECT_LT(distance(x, y, bx, by), 200.0) << "the grid should sit on the vessel's data at B";
+  EXPECT_GT(distance(x, y, 0.0, 0.0), 2000.0) << "A's data must not be in a B-centred window";
+}
+
+// window_frame set to a static frame at A: the grid holds A's tiles although the
+// vessel is at B, and still does once the vessel has moved to C.
+TEST_F(GridWindow, StaticWindowFrameFixesTheWindowAndIgnoresTheVessel)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("window_frame", std::string("demo_survey"))});
+  EXPECT_EQ(CubeBathymetryTestAccess::windowCentreFrame(*node_), "demo_survey");
+
+  ping("sensor_b", kLonB, 10.0);      // B is outside the window: nothing to publish
+  const auto before_a = grids_.size();
+  ping("sensor_a", kLonA, 20.0);      // publishes A's tiles
+  ASSERT_GT(grids_.size(), before_a) << "A's data is in the window: a grid is published";
+  // The window and the map origin are both at A, so the position alone would also
+  // match an empty grid at (0, 0): the grid must hold A's cells.
+  EXPECT_GT(grids_.back()->info.length_x, 0.0);
+  EXPECT_GT(grids_.back()->info.length_y, 0.0);
+  double x = 0.0, y = 0.0;
+  latestPosition(x, y);
+  EXPECT_LT(distance(x, y, 0.0, 0.0), 200.0) << "the window is at A whatever the vessel does";
+
+  publishFrames(kLonC);               // the vessel moves to C
+  spin(std::chrono::milliseconds(300));
+  const auto count = grids_.size();
+  ping("sensor_a", kLonA, 30.0);
+  ASSERT_GT(grids_.size(), count);
+  EXPECT_GT(grids_.back()->info.length_x, 0.0);
+  EXPECT_GT(grids_.back()->info.length_y, 0.0);
+  latestPosition(x, y);
+  EXPECT_LT(distance(x, y, 0.0, 0.0), 200.0) << "a moved vessel must not move the window";
+}
+
+// grid_publish_interval throttles by message stamp: two clouds inside the interval
+// give one publish, a third past it gives another.
+TEST_F(GridWindow, GridPublishIntervalThrottlesByStamp)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("grid_publish_interval", 0.5)});
+  EXPECT_DOUBLE_EQ(CubeBathymetryTestAccess::gridPublishInterval(*node_), 0.5);
+
+  ping("sensor_b", kLonB, 100.0);
+  ASSERT_EQ(grids_.size(), 1u) << "the first cloud always publishes";
+  ping("sensor_b", kLonB, 100.1);
+  EXPECT_EQ(grids_.size(), 1u) << "0.1 s later is inside the interval";
+  ping("sensor_b", kLonB, 100.7);
+  EXPECT_EQ(grids_.size(), 2u) << "0.7 s after the last publish is past the interval";
+  ping("sensor_b", kLonB, 101.1);
+  EXPECT_EQ(grids_.size(), 2u) << "0.4 s after the second publish is inside it again";
+}
+
+// The default interval is the historical 5 s, and an unusable value falls back to
+// it (with the parameter store reporting the value in use).
+class GridPublishIntervalFallback : public GridWindow,
+  public ::testing::WithParamInterface<double>
+{
+};
+
+TEST_P(GridPublishIntervalFallback, UnusableIntervalsFallBackToTheDefault)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("grid_publish_interval", GetParam())});
+  EXPECT_DOUBLE_EQ(CubeBathymetryTestAccess::gridPublishInterval(*node_), 5.0);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("grid_publish_interval").as_double(), 5.0);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  GridWindow, GridPublishIntervalFallback,
+  ::testing::Values(
+    0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+    std::numeric_limits<double>::infinity(), 1e300));
+
+TEST_F(GridWindow, DefaultIntervalIsFiveSeconds)
+{
+  publishFrames();
+  startNode({});
+  EXPECT_DOUBLE_EQ(CubeBathymetryTestAccess::gridPublishInterval(*node_), 5.0);
+}
+
+// soundings_queue_depth sets the depth of the soundings subscription (the middleware's
+// own view of it, not the parameter), and the subscription stays best effort so it
+// still matches detections_to_pointcloud's best-effort writer.
+TEST_F(GridWindow, SoundingsQueueDepthIsApplied)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("soundings_queue_depth", 200)});
+  const rclcpp::QoS qos = CubeBathymetryTestAccess::soundingsQos(*node_);
+  EXPECT_EQ(qos.depth(), 200u);
+  EXPECT_EQ(qos.history(), rclcpp::HistoryPolicy::KeepLast);
+  EXPECT_EQ(qos.reliability(), rclcpp::ReliabilityPolicy::BestEffort);
+  EXPECT_EQ(qos.durability(), rclcpp::DurabilityPolicy::Volatile);
+
+  // read_only: a runtime set is refused rather than accepted and ignored.
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("soundings_queue_depth", 5)).successful);
+}
+
+TEST_F(GridWindow, SoundingsQueueDepthDefaultsTo100)
+{
+  publishFrames();
+  startNode({});
+  EXPECT_EQ(CubeBathymetryTestAccess::soundingsQos(*node_).depth(), 100u);
+  EXPECT_EQ(node_->get_parameter("soundings_queue_depth").as_int(), 100);
+}
+
+// A depth the middleware cannot honour (or a typo with extra zeros) falls back to
+// the default rather than failing configure or reserving a huge history.
+class SoundingsQueueDepthFallback : public GridWindow,
+  public ::testing::WithParamInterface<int64_t>
+{
+};
+
+TEST_P(SoundingsQueueDepthFallback, UnusableDepthsFallBackToTheDefault)
+{
+  publishFrames();
+  startNode({rclcpp::Parameter("soundings_queue_depth", GetParam())});
+  EXPECT_EQ(CubeBathymetryTestAccess::soundingsQos(*node_).depth(), 100u);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  GridWindow, SoundingsQueueDepthFallback,
+  ::testing::Values(int64_t{0}, int64_t{-1}, int64_t{10001}, int64_t{1000000000}));
+
+// The stale-cloud guard: a cloud whose pose has aged out of the tf buffer is
+// dropped and counted, never placed with the latest transform; a cloud inside the
+// history is folded in as before.
+TEST_F(GridWindow, CloudOlderThanTfHistoryIsDroppedAndCounted)
+{
+  publishFrames();
+  startNode({});
+  feedDynamicPose("dyn_vessel", kLonA, 1000.0, 1020.0);  // the buffer keeps 1010 to 1020
+
+  deliver("dyn_vessel", kLonA, 1005.0);  // 15 s before the latest transform: pose pruned
+  EXPECT_EQ(droppedOld(), 1u);
+  EXPECT_EQ(residentTiles(), 0u) << "a cloud older than the tf history must not be ingested";
+
+  deliver("dyn_vessel", kLonA, 1015.5);  // inside the history: interpolated, as before
+  EXPECT_EQ(droppedOld(), 1u);
+  EXPECT_GT(residentTiles(), 0u) << "a cloud inside the tf history is ingested";
+}
+
+// The latest-transform fallback stays for a stamp newer than the newest pose (a pose
+// source slower than the sonar). A start-up cloud stamped before the first pose sample
+// ever received has no pose either, however short the buffer still is: dropped.
+TEST_F(GridWindow, NewerCloudKeepsTheFallbackAndStartUpCloudIsDropped)
+{
+  publishFrames();
+  startNode({});
+  feedDynamicPose("dyn_a", kLonA, 1000.0, 1002.0);  // a short, young buffer
+  feedDynamicPose("dyn_b", kLonB, 1000.0, 1002.0);
+
+  deliver("dyn_a", kLonA, 999.0);   // 3 s before the latest pose, before the first one
+  EXPECT_EQ(residentTiles(), 0u) << "a cloud before the first pose is not placed";
+  EXPECT_EQ(droppedOld(), 1u);
+
+  deliver("dyn_b", kLonB, 1005.0);  // 3 s after the newest pose
+  EXPECT_GT(residentTiles(), 0u) << "a newer cloud keeps the latest-transform fallback";
+  EXPECT_EQ(droppedOld(), 1u);
+}
+
+// Start-up with a single pose sample (tf2 reports NoDataForExtrapolation, not
+// backward or forward, for any other stamp): a cloud before it is dropped, one after
+// it keeps the fallback.
+TEST_F(GridWindow, SinglePoseSampleDecidesBySide)
+{
+  publishFrames();
+  startNode({});
+  feedDynamicPose("dyn_one", kLonA, 1000.0, 1000.0);
+
+  deliver("dyn_one", kLonA, 999.5);
+  EXPECT_EQ(residentTiles(), 0u) << "a cloud before the only pose is not placed";
+  EXPECT_EQ(droppedOld(), 1u);
+
+  deliver("dyn_one", kLonA, 1000.5);
+  EXPECT_GT(residentTiles(), 0u) << "a cloud after the only pose keeps the fallback";
+  EXPECT_EQ(droppedOld(), 1u);
+}
+
+// Two dynamic transforms at different histories plus a static sensor mount:
+// earth -> dyn_odom lags (newest 1015, holds 1005..1015), dyn_odom -> dyn_base is
+// current (newest 1020, holds 1010..1020), dyn_base -> dyn_sonar is static. The
+// latest common time is 1015. A cloud at 1007 is inside the lagging transform's
+// history and only 8 s before the common time, but its vessel pose (dyn_base) has
+// been pruned: it must be dropped, not placed with the pose at 1015. This is also
+// the mixed dynamic-vessel / static-sensor chain.
+TEST_F(GridWindow, CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain)
+{
+  publishFrames();
+  startNode({});
+  auto edge = [](const std::string & parent, const std::string & child, double t_s) {
+      geometry_msgs::msg::TransformStamped t;
+      t.header.frame_id = parent;
+      t.child_frame_id = child;
+      t.header.stamp = rclcpp::Time(static_cast<int64_t>(t_s * 1e9), RCL_SYSTEM_TIME);
+      t.transform.rotation.w = 1.0;
+      return t;
+    };
+  for (double t = 1000.0; t <= 1015.0 + 1e-6; t += 1.0) {
+    auto odom = frameAt("dyn_odom", kLat, kLonA);
+    odom.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), RCL_SYSTEM_TIME);
+    CubeBathymetryTestAccess::addTransform(*node_, odom);
+  }
+  for (double t = 1000.0; t <= 1020.0 + 1e-6; t += 1.0) {
+    CubeBathymetryTestAccess::addTransform(*node_, edge("dyn_odom", "dyn_base", t));
+  }
+  CubeBathymetryTestAccess::addTransform(*node_, edge("dyn_base", "dyn_sonar", 0.0), true);
+  // A second static mount, at site B, so a cloud through it lands on tiles the
+  // dyn_sonar clouds never touch.
+  auto mount_b = edge("dyn_base", "dyn_sonar_b", 0.0);
+  const auto a = ecefAt(kLat, kLonA, 0.0);
+  const auto b = ecefAt(kLat, kLonB, 0.0);
+  mount_b.transform.translation.x = b.x() - a.x();
+  mount_b.transform.translation.y = b.y() - a.y();
+  mount_b.transform.translation.z = b.z() - a.z();
+  CubeBathymetryTestAccess::addTransform(*node_, mount_b, true);
+
+  deliver("dyn_sonar", kLonA, 1007.0);  // before dyn_base's oldest (1010)
+  EXPECT_EQ(droppedOld(), 1u);
+  EXPECT_EQ(residentTiles(), 0u) << "a cloud whose vessel pose was pruned must not be placed";
+
+  deliver("dyn_sonar", kLonA, 1012.0);  // inside both histories: interpolated
+  EXPECT_EQ(droppedOld(), 1u);
+  const std::size_t inside = residentTiles();
+  EXPECT_GT(inside, 0u) << "a cloud inside every transform's history is ingested";
+
+  deliver("dyn_sonar_b", kLonB, 1018.0);  // after dyn_odom's newest: forward, fallback kept
+  EXPECT_EQ(droppedOld(), 1u) << "a newer cloud keeps the latest-transform fallback";
+  EXPECT_GT(residentTiles(), inside) << "the newer cloud is ingested, on B's untouched tiles";
+}
+
+// The race between lookupForPing's two lookups, replayed deterministically: the
+// listener thread can add a pose sample newer than the stamp after the lookup at
+// the stamp failed forward and before the latest-transform lookup. The test's lookup
+// adds that sample at exactly that point. The cloud is then interpolable, so it is
+// found at its own stamp, not dropped as older than the history. The two cases
+// after it show the retry does not rescue a cloud that has no pose.
+TEST_F(GridWindow, PoseArrivingBetweenTheLookupsIsNotMistakenForAnOldCloud)
+{
+  publishFrames();
+  startNode({});
+  tf2_ros::Buffer & buffer = CubeBathymetryTestAccess::tfBuffer(*node_);
+  auto at = [](double t_s) {
+      return rclcpp::Time(static_cast<int64_t>(t_s * 1e9), RCL_SYSTEM_TIME);
+    };
+  auto addPose = [&](const std::string & frame, double t_s) {
+      auto tf = frameAt(frame, kLat, kLonA);
+      tf.header.stamp = at(t_s);
+      CubeBathymetryTestAccess::addTransform(*node_, tf);
+    };
+  int calls = 0;
+  std::string frame;
+  rclcpp::Time stamp;
+  std::function<void()> on_first_failure;
+  auto lookup = [&](bool latest) -> geometry_msgs::msg::TransformStamped {
+      ++calls;
+      try {
+        return latest ?
+               buffer.lookupTransform("earth", frame, tf2::TimePointZero) :
+               buffer.lookupTransform("earth", frame, stamp);
+      } catch (const tf2::TransformException &) {
+        if (calls == 1 && on_first_failure) {
+          on_first_failure();
+        }
+        throw;
+      }
+    };
+  geometry_msgs::msg::TransformStamped out;
+
+  // Poses at 1000..1002, cloud at 1002.5: forward; the 1003 sample lands before
+  // the second lookup.
+  for (double t = 1000.0; t <= 1002.0 + 1e-6; t += 1.0) {
+    addPose("dyn_race", t);
+  }
+  frame = "dyn_race";
+  stamp = at(1002.5);
+  on_first_failure = [&]() {addPose("dyn_race", 1003.0);};
+  EXPECT_EQ(CubeBathymetryTestAccess::decidePingTransform(lookup, stamp, out), "found");
+  EXPECT_EQ(calls, 3) << "stamp (forward), latest (1003), stamp again (interpolated)";
+  EXPECT_EQ(rclcpp::Time(out.header.stamp).nanoseconds(), stamp.nanoseconds())
+    << "the cloud is placed with the transform at its own stamp, not the latest";
+
+  // Backward on the first lookup (before the oldest of 1000..1003): dropped, no retry.
+  calls = 0;
+  on_first_failure = nullptr;
+  stamp = at(999.0);
+  EXPECT_EQ(CubeBathymetryTestAccess::decidePingTransform(lookup, stamp, out), "older");
+  EXPECT_EQ(calls, 2);
+
+  // One sample, after the stamp (NoData, not backward): the retry fails the same
+  // way and the cloud is dropped.
+  calls = 0;
+  addPose("dyn_single", 1000.0);
+  frame = "dyn_single";
+  stamp = at(999.5);
+  EXPECT_EQ(CubeBathymetryTestAccess::decidePingTransform(lookup, stamp, out), "older");
+  EXPECT_EQ(calls, 3);
+}
+
+// A chain of static transforms never extrapolates, so an old stamp is never dropped
+// (every other test here stamps its clouds in 1970 against static frames). The mixed
+// chain (dynamic vessel, static sensor) is CloudBeforeOneTransformsHistoryIsDropped-
+// InAMixedChain.
+TEST_F(GridWindow, StaticChainIsNeverDroppedAsOld)
+{
+  publishFrames();
+  startNode({});
+  deliver("sensor_a", kLonA, 10.0);
+  EXPECT_GT(residentTiles(), 0u);
+  EXPECT_EQ(droppedOld(), 0u);
+}

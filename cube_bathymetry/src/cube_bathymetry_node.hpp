@@ -28,14 +28,17 @@
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <cstdint>
 #include <ctime>
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -407,10 +410,35 @@ public:
     //    on `grid` (the bounded collision-avoidance view that replaces the old
     //    whole-survey publish).
     //  - base_link_frame: vessel frame used to center the CA window.
+    //  - window_frame: when set, the window is centred on THIS frame instead of
+    //    base_link_frame (same lookup earth <- frame, same fallbacks). A static
+    //    frame gives a fixed window: one node fusing several vessels' soundings
+    //    (the four-boat demo) publishes the whole area from a frame at its
+    //    centre with the radius covering it, instead of following one hull.
+    //    Empty (default) keeps the vessel-centred behaviour.
+    //  - grid_publish_interval: least time between two `grid` publishes, in
+    //    seconds of message stamp. The publish is driven by the soundings
+    //    stream: the first cloud folded in once the interval has elapsed is
+    //    the one that publishes, so a cloud is visible on `grid` at most one
+    //    interval plus one ping period after it arrives. Was a 5.0 s constant.
     max_resident_tiles_ =
       static_cast<std::size_t>(declareOnce<int64_t>("max_resident_tiles", 64));
     ca_window_radius_m_ = declareOnce<double>("ca_window_radius_m", 200.0);
     base_link_frame_ = declareOnce<std::string>("base_link_frame", "base_link");
+    window_frame_ = declareOnce<std::string>("window_frame", "");
+    grid_publish_interval_s_ = declareOnce<double>("grid_publish_interval", 5.0);
+    grid_publish_interval_s_ = usableIntervalOrDefault(
+      "grid_publish_interval", grid_publish_interval_s_, 5.0);
+    // Say where the window is centred: a window_frame set by mistake in a vessel
+    // launch would otherwise hold the collision-avoidance window still while the
+    // hull leaves it, without a word.
+    RCLCPP_INFO(get_logger(),
+      "grid window: %.0f m around %s (%s), published at most every %g s",
+      ca_window_radius_m_, windowCentreFrame().c_str(),
+      window_frame_.empty() ?
+      "base_link_frame: follows the vessel" :
+      "window_frame: does NOT follow the vessel; a static frame holds it fixed",
+      grid_publish_interval_s_);
 
     // (The coherence WARN against the CA window runs once the sheet is built.)
 
@@ -698,8 +726,31 @@ public:
       "~/coverage_requests", rclcpp::QoS(10).reliable(),
       std::bind(&CubeBathymetry::tileRequestCallback, this, std::placeholders::_1));
 
+    // Soundings queue depth. The subscription stays BEST_EFFORT (SensorDataQoS):
+    // detections_to_pointcloud publishes best effort, and a RELIABLE reader
+    // does not match a best-effort writer at all, so "reliable" would mean no
+    // soundings rather than no drops. Best effort also never makes a sonar
+    // driver block or retransmit over a radio link. What a deeper queue buys is
+    // room for the clouds that arrive while this node's single executor thread
+    // is busy (a grid publish, an eviction save, a reset): SensorDataQoS keeps
+    // 5, which is 0.1-0.25 s of a 20-50 Hz sonar and 0.14 s of the four-boat
+    // demo's ~35 clouds/s, so any longer stall overwrote clouds silently. The
+    // default of 100 is 2-5 s of one 20-50 Hz sonar: it covers a multi-second
+    // stall for a few MB of RAM even at 1024 beams per cloud. A deeper queue does
+    // not add latency while the node keeps up; under a sustained overload it
+    // bounds how stale the cloud being folded in can be (depth / rate).
+    rcl_interfaces::msg::ParameterDescriptor queue_desc;
+    queue_desc.description =
+      "Depth of the best-effort soundings subscription queue (KEEP_LAST). "
+      "Clouds arriving while the executor is busy wait here; beyond the depth "
+      "the oldest is overwritten silently. Default 100 (2-5 s of a 20-50 Hz "
+      "sonar). Read at configure; read_only.";
+    queue_desc.read_only = true;
+    const std::int64_t queue_raw =
+      declareOnce<int64_t>("soundings_queue_depth", kDefaultSoundingsQueueDepth, queue_desc);
+    soundings_queue_depth_ = usableQueueDepthOrDefault(queue_raw);
     ping_subscription_ = create_subscription<sensor_msgs::msg::PointCloud2>("soundings",
-      rclcpp::SensorDataQoS(),
+      rclcpp::SensorDataQoS().keep_last(soundings_queue_depth_),
       std::bind(&CubeBathymetry::pingCallback, this, std::placeholders::_1));
 
     // SonarInfo curve delivery (#102): the driver declares the sensor's
@@ -973,6 +1024,25 @@ private:
     gain_declaration_ = cube::GainDeclaration();
   }
 
+  /// Soundings queue depth: default and the accepted range. The cap keeps a typo
+  /// (an extra zero or two) from reserving an unbounded history in the middleware.
+  static constexpr std::int64_t kDefaultSoundingsQueueDepth = 100;
+  static constexpr std::int64_t kMaxSoundingsQueueDepth = 10000;
+
+  /// @p value when it is a usable queue depth (1 to kMaxSoundingsQueueDepth);
+  /// otherwise warn and return the default. The parameter is read_only, so it
+  /// keeps showing the value as given; the WARN names the depth in use.
+  std::size_t usableQueueDepthOrDefault(std::int64_t value)
+  {
+    if (value >= 1 && value <= kMaxSoundingsQueueDepth) {
+      return static_cast<std::size_t>(value);
+    }
+    RCLCPP_WARN(get_logger(),
+      "soundings_queue_depth=%" PRId64 " is not in [1, %" PRId64 "]; using default %" PRId64,
+      value, kMaxSoundingsQueueDepth, kDefaultSoundingsQueueDepth);
+    return static_cast<std::size_t>(kDefaultSoundingsQueueDepth);
+  }
+
   /// Release everything on_configure and on_activate created, so nothing of the
   /// old configuration can run afterwards. Shared by on_cleanup (after its final
   /// flush has succeeded) and on_shutdown (which cannot refuse). Safe to call
@@ -1086,6 +1156,11 @@ private:
   double capture_spacing_scale_ = 0.71;
   int grid_cell_count_ = 25;
   rclcpp::Time last_grid_publish_time_;
+  // Soundings clouds pingCallback dropped because their stamp is before the oldest
+  // pose sample held for some transform in their chain (lookupForPing): pruned
+  // from the tf buffer's history, or never received (start-up). Counted over the
+  // node's life; the throttled WARN carries the running total.
+  std::uint64_t pings_dropped_older_than_tf_history_ = 0;
 
   // Last good map<-earth transform, cached so a publish-time TF miss reuses the
   // last alignment rather than starving the collision-avoidance grid (#21).
@@ -1095,6 +1170,8 @@ private:
   // Incremental per-tile coverage stream (~/tiles, #70).
   rclcpp_lifecycle::LifecyclePublisher<grid_map_msgs::msg::GridMap>::SharedPtr tiles_publisher_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr ping_subscription_;
+  // Depth the soundings subscription was created with (soundings_queue_depth).
+  std::size_t soundings_queue_depth_ = kDefaultSoundingsQueueDepth;
 
   // SonarInfo curve delivery state (#102). All touched only from the node's
   // single-threaded executor (configure + subscription callbacks).
@@ -1349,6 +1426,8 @@ private:
   std::size_t max_resident_tiles_ = 64;
   double ca_window_radius_m_ = 200.0;
   std::string base_link_frame_ = "base_link";
+  std::string window_frame_;                 // empty: the window follows base_link_frame_
+  double grid_publish_interval_s_ = 5.0;     // least seconds between `grid` publishes
 
   // Last known vessel position, cached so a brief vessel-TF gap keeps the CA
   // window bounded (reuse the last fix) instead of falling back to the full set.
@@ -1438,32 +1517,53 @@ private:
     publishDirtyTiles(map_from_earth);
   }
 
+  // The frame the `grid` window is centred on: window_frame when set (a static
+  // frame makes the window fixed), else the vessel's base_link_frame.
+  const std::string & windowCentreFrame() const
+  {
+    return window_frame_.empty() ? base_link_frame_ : window_frame_;
+  }
+
   // Collision-avoidance grid: project only the resident tiles within
-  // ca_window_radius_m of the vessel onto the existing `grid` topic (bounded
-  // extent, unchanged contract). Unknown cells in the window are NaN (lethal
-  // under the costmap's unsurveyed_is_lethal). On a vessel-TF miss, reuse the last
-  // known vessel position so the window stays bounded through brief TF gaps; only
-  // before any fix has ever been seen do we fall back to the full resident set
-  // (itself bounded by eviction) so the CA grid stays alive rather than starving.
+  // ca_window_radius_m of the window centre (the vessel, or window_frame) onto
+  // the existing `grid` topic (bounded extent, unchanged contract). Unknown cells
+  // in the window are NaN (lethal under the costmap's unsurveyed_is_lethal). On a
+  // centre-TF miss, reuse the last known centre so the window stays bounded
+  // through brief TF gaps; only before any fix has ever been seen do we fall back
+  // to the full resident set (itself bounded by eviction) so the CA grid stays
+  // alive rather than starving.
   void publishCaGrid(const Eigen::Isometry3d & map_from_earth)
   {
     std::vector<std::shared_ptr<const cube::GeoGrid>> window;
     double lat = 0.0;
     double lon = 0.0;
-    if(lookupVesselLatLon(lat, lon)) {
+    const std::string & centre_frame = windowCentreFrame();
+    if(lookupVesselLatLon(centre_frame, lat, lon)) {
       last_vessel_lat_ = lat;
       last_vessel_lon_ = lon;
       have_vessel_pos_ = true;
       window = gridsInCaWindow(lat, lon);
     } else if(have_vessel_pos_) {
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
-        "No vessel transform earth <- " << base_link_frame_ << "; reusing the last "
-        "known vessel position to keep the CA window bounded");
+        "No window-centre transform earth <- " << centre_frame << "; reusing the "
+        "last known centre to keep the CA window bounded");
       window = gridsInCaWindow(last_vessel_lat_, last_vessel_lon_);
     } else {
-      RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
-        "No vessel transform earth <- " << base_link_frame_ << " yet; publishing "
-        "the full resident set as the CA grid (bounded by eviction)");
+      if (!window_frame_.empty()) {
+        // An explicitly set window_frame that has never resolved (a typo, or its
+        // static broadcaster not running) is a configuration error, not a TF gap:
+        // the window it asked for never exists.
+        RCLCPP_ERROR_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+          "window_frame '" << window_frame_ << "' has never resolved (no transform "
+          "earth <- " << window_frame_ << "): the grid window is NOT where it was set. "
+          "Publishing the full resident set as the CA grid, and this continues for as long "
+          "as the frame does not resolve. Check the frame name and that its transform is "
+          "broadcast.");
+      } else {
+        RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+          "No window-centre transform earth <- " << centre_frame << " yet; publishing "
+          "the full resident set as the CA grid (bounded by eviction)");
+      }
       for (const auto & g : geo_map_sheet_->grids()) {
         window.push_back(g);
       }
@@ -2479,7 +2579,8 @@ private:
   /// does not replace; AllCallbacksShareTheDefaultGroup pins what they hold.) The
   /// cost is that the prime is a whole-store disk read that BLOCKS the executor
   /// for its duration while the node is active (unlike configure): the
-  /// best-effort depth-5 ping subscription drops pings meanwhile.
+  /// best-effort ping subscription drops pings meanwhile once soundings_queue_depth
+  /// are queued.
   ///
   /// A reset also refuses when the running session primed prior-store tiles (it has
   /// the blunder gate) and the rebuild primes none: load() does not throw for a prior
@@ -2608,12 +2709,12 @@ private:
   /// the swap, outside the build's own try block.
   std::function<void()> reset_fault_injector_;
 
-  // Vessel lat/lon from earth <- base_link (translation = the ECEF position of
-  // the base_link origin).
-  bool lookupVesselLatLon(double & lat, double & lon)
+  // Lat/lon of a frame's origin from earth <- frame (translation = the ECEF
+  // position of the origin): the vessel's base_link, or the window frame.
+  bool lookupVesselLatLon(const std::string & frame, double & lat, double & lon)
   {
     geometry_msgs::msg::TransformStamped t;
-    if(!lookupAtOrLatest("earth", base_link_frame_, get_clock()->now(), t)) {
+    if(!lookupAtOrLatest("earth", frame, get_clock()->now(), t)) {
       return false;
     }
     gz4d::GeoPointECEF ecef(
@@ -2889,7 +2990,9 @@ private:
   // ping rate (#36), so an exact-stamp lookup routinely extrapolates. Platform
   // pose varies slowly relative to a ping interval, so the latest transform is
   // an acceptable placement -- far better than dropping the ping and silently
-  // emptying the grid. Mirrors detections_to_pointcloud (PR #33).
+  // emptying the grid. Mirrors detections_to_pointcloud (PR #33). Soundings
+  // clouds go through lookupForPing instead, which keeps this rule but drops a
+  // cloud stamped before the oldest pose sample held in its chain.
   bool lookupAtOrLatest(
     const std::string & target, const std::string & source,
     const rclcpp::Time & stamp, geometry_msgs::msg::TransformStamped & out)
@@ -2909,6 +3012,129 @@ private:
     }
   }
 
+  /// Outcome of the soundings path's transform lookup (lookupForPing).
+  enum class PingTransform
+  {
+    kFound,             ///< `out` holds the transform to place the cloud with
+    kOlderThanHistory,  ///< stamped before the oldest sample of an edge: drop it
+    kNone,              ///< no transform earth <- frame at all
+  };
+
+  /// earth <- @p source for a soundings cloud stamped @p stamp: lookupAtOrLatest's
+  /// rule (the exact stamp, else the latest transform), EXCEPT for a cloud stamped
+  /// before the oldest sample some dynamic edge of the chain still holds. Placing
+  /// such a cloud with the latest transform would put it where the vessel is NOW,
+  /// with today's heading, roll and pitch, and those wrong soundings would stay in
+  /// the CUBE hypotheses, the draft store and the `grid` window until a reset. It
+  /// is dropped and counted instead.
+  ///
+  /// The decision is per edge, read from tf2 and not from the exception text:
+  ///  - The lookup at the stamp walks the chain edge by edge and stops at the
+  ///    first edge that cannot serve it; tf2::BackwardExtrapolationException
+  ///    means that edge holds two or more samples and the stamp is before its
+  ///    oldest one. Dropped.
+  ///  - Any other extrapolation failure (forward on some edge, or an edge holding
+  ///    one sample: tf2::NoDataForExtrapolationException) falls back to the lookup
+  ///    at TimePointZero, which is at the chain's latest common time C, the
+  ///    minimum over the dynamic edges of their newest stamps. If C is AFTER the
+  ///    stamp, every edge's newest sample is after the stamp, so the edge that
+  ///    failed has none at or before it: the stamp is before that edge's oldest
+  ///    (or only) sample. Dropped. If C is before the stamp, the stamp is newer
+  ///    than the latest common pose (a pose source slower than the sonar, #36)
+  ///    and the latest transform is used, as before. A stamp that is backward on
+  ///    one edge and forward on another is caught either way: whichever tf2
+  ///    meets first, the lookup at C then fails too (C is before that edge's
+  ///    oldest sample), and the cloud is not placed.
+  ///  - The tf listener fills the buffer from its own thread, so a sample newer
+  ///    than the stamp can land between the two lookups: the stamp was forward
+  ///    on the first and is interpolable now, yet C is after it. So when the
+  ///    first failure was not backward and C is after the stamp, the lookup at
+  ///    the stamp is tried once more. Success: that transform, at the cloud's
+  ///    own stamp, is used. Backward: the stamp is before an edge's oldest
+  ///    sample, dropped. Any other failure (an edge still holding one sample,
+  ///    now after the stamp; the buffer cleared meanwhile): the rule above,
+  ///    dropped, since C is after the stamp. Only a lookup at the stamp, or the
+  ///    latest transform when C is before the stamp, is ever returned as found.
+  ///
+  /// tf2 cannot tell a sample pruned from the buffer (the node fell behind the
+  /// stream, by up to the cache length on a fast edge) from one never received
+  /// (a cloud stamped before the first pose sample at start-up). Both are
+  /// dropped: in neither case is there a pose for the cloud, and the start-up
+  /// loss is at most the clouds queued before the pose source began. A
+  /// static-only chain never fails at any stamp (StaticCache), so it is never
+  /// dropped. @p behind_s is set to how far the stamp is before the latest
+  /// common time when the fallback lookup succeeded (negative: after it), and to
+  /// NaN when it did not.
+  PingTransform lookupForPing(
+    const std::string & source, const rclcpp::Time & stamp,
+    geometry_msgs::msg::TransformStamped & out, double & behind_s)
+  {
+    return decidePingTransform(
+      [this, &source, &stamp](bool latest) {
+        return latest ?
+               tf_buffer_->lookupTransform("earth", source, tf2::TimePointZero) :
+               tf_buffer_->lookupTransform("earth", source, stamp);
+      },
+      stamp, out, behind_s);
+  }
+
+  /// lookupForPing's decision, with the lookup passed in so a test can change
+  /// the buffer between lookups. @p lookup (false) is earth <- source at
+  /// @p stamp, @p lookup (true) the latest transform (tf2::TimePointZero); each
+  /// returns the transform or throws tf2::TransformException. @p out is written
+  /// only when the result is kFound.
+  template<typename Lookup>
+  static PingTransform decidePingTransform(
+    Lookup && lookup, const rclcpp::Time & stamp,
+    geometry_msgs::msg::TransformStamped & out, double & behind_s)
+  {
+    behind_s = std::numeric_limits<double>::quiet_NaN();
+    bool backward = false;
+    try {
+      out = lookup(false);
+      return PingTransform::kFound;
+    } catch (const tf2::BackwardExtrapolationException &) {
+      backward = true;
+    } catch (const tf2::ExtrapolationException &) {
+      // Forward or single-sample: decided from the latest common time below.
+    } catch (const tf2::TransformException &) {
+      return PingTransform::kNone;
+    }
+    geometry_msgs::msg::TransformStamped latest;
+    bool have_latest = true;
+    try {
+      latest = lookup(true);
+    } catch (const tf2::TransformException &) {
+      have_latest = false;
+    }
+    if (have_latest) {
+      const std::int64_t behind_ns =
+        rclcpp::Time(latest.header.stamp).nanoseconds() - stamp.nanoseconds();
+      behind_s = static_cast<double>(behind_ns) * 1e-9;
+      if (behind_ns > 0) {
+        if (!backward) {
+          // A sample newer than the stamp may have arrived since the first
+          // lookup (see the doc comment): try the stamp once more.
+          try {
+            out = lookup(false);
+            return PingTransform::kFound;
+          } catch (const tf2::TransformException &) {
+            // Backward, or still no sample at or before the stamp: dropped.
+          }
+        }
+        backward = true;
+      }
+    }
+    if (backward) {
+      return PingTransform::kOlderThanHistory;
+    }
+    if (!have_latest) {
+      return PingTransform::kNone;
+    }
+    out = latest;
+    return PingTransform::kFound;
+  }
+
   void pingCallback(const sensor_msgs::msg::PointCloud2::UniquePtr & msg)
   {
     if (get_current_state().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
@@ -2920,12 +3146,34 @@ private:
     // mirroring bag_to_geotiff.cpp:553-559. The published grid_map stays in
     // map_frame_ -- publishGrid() projects the GeoMapSheet back at publish time.
     geometry_msgs::msg::TransformStamped transform;
-    if(!lookupAtOrLatest("earth", msg->header.frame_id,
-        rclcpp::Time(msg->header.stamp), transform))
-    {
+    double behind_s = 0.0;
+    const PingTransform found = lookupForPing(
+      msg->header.frame_id, rclcpp::Time(msg->header.stamp), transform, behind_s);
+    if (found == PingTransform::kNone) {
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
         "No transform earth <- " << msg->header.frame_id <<
         " (at ping time or latest); dropping ping -- grid will not update");
+      return;
+    }
+    if (found == PingTransform::kOlderThanHistory) {
+      ++pings_dropped_older_than_tf_history_;
+      const double history_s = std::chrono::duration<double>(
+        tf_buffer_->getCacheLength()).count();
+      std::ostringstream when;
+      if (std::isfinite(behind_s)) {
+        when << behind_s << " s before the latest transform earth <- " << msg->header.frame_id;
+      } else {
+        when << "before the oldest pose held for earth <- " << msg->header.frame_id <<
+          " (no latest transform either)";
+      }
+      RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+        "Dropping a soundings cloud in " << msg->header.frame_id << " stamped " <<
+        when.str() << ": it is older than the oldest sample of a transform in its chain "
+        "(the tf buffer keeps " << history_s << " s per transform), so there is no pose "
+        "for it and the latest one would misplace it (" << pings_dropped_older_than_tf_history_ <<
+        " dropped so far). Causes: the node falling behind the soundings stream; the "
+        "sonar host's clock running behind the pose host's (check time sync if every "
+        "cloud is dropped); or a cloud that predates the first pose received (start-up).");
       return;
     }
 
@@ -3102,7 +3350,7 @@ private:
 
     if(last_grid_publish_time_.nanoseconds() == 0 ||
       rclcpp::Time(msg->header.stamp) - last_grid_publish_time_ >
-      rclcpp::Duration::from_seconds(5.0))
+      rclcpp::Duration::from_seconds(grid_publish_interval_s_))
     {
       publishBounded();
       // Evict OUTSIDE publishBounded so RAM bounding runs even when a publish-time

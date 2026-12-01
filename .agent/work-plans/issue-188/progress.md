@@ -1,0 +1,388 @@
+---
+issue: 188
+---
+
+# Issue #188 — Field import: cube_bathymetry (2026-10-23), grid window, soundings queue, ingest report, publish thread, coverage reset gate and drying rule
+
+## Issue Review
+**Status**: complete
+**When**: 2026-11-30 14:58 -05:00
+**By**: Claude Code Agent (claude-sonnet-5-5)
+
+**Issue**: #188
+
+### Scope Assessment
+
+**Well-scoped?** Yes, as a six-slice import. Each slice is one reviewable pull request and the order is the field branch's own commit order. Checked by trial merges (`git merge-tree`, then a sequential merge of each prefix into a scratch clone of `origin/jazzy`, keeping both sides of each conflict): every prefix merges with only the conflicts listed below. Not checked by build, because Jazzy cannot be built on this machine.
+**Right repo?** Yes. All eight commits touch only `cube_bathymetry` and `coverage_assessment`, plus root docs (`README.md`, `AGENTS.md`).
+**Serves**: none written down (the project keeps no goals file registered); in practice the vessel `grid` collision-avoidance window and coverage scoring.
+**Design picture?** No change to a design document; the project has none. The drying rule (slice 6) changes what `area_covered` means; the `marine_interfaces` message comments still state the old rule (the field commit's own README says so).
+**Dependencies**: none on other issues. Between slices, the documented dependencies hold in the field order: `e73ad6a` reads `soundings_queue_depth_` that `6f2f48a` adds (it needs it to print "~N of depth D queued"); `7913170` only extends the phases the report already lists (publish, ca_grid, tiles); the report's header comment mentions "the grid publish worker" before slice 4 lands, a harmless forward reference in a comment. No later commit repairs a test an earlier one adds: the only removed test line across `6f2f48a`, `e73ad6a`, `7913170` is one comment line, and each slice adds its own tests (`test_grid_window` cases, `test_ingest_stats`, `test_publish_worker`).
+
+**Conflicts by slice** (each prefix merged into `origin/jazzy` = `5da5db9`, which has not moved since this morning; `rolling` = `07fcf2b`, also unchanged):
+
+| Slice | Commits | Conflicts on `jazzy` |
+|---|---|---|
+| 1 | `7f2fbdd` | none (clean) |
+| 2 | `6f2f48a` | `cube_bathymetry/src/cube_bathymetry_node.hpp`, members hunk: GitHub's `ScopeExit` and `clearBackscatterAndGainState()` against the queue-depth constants and `usableQueueDepthOrDefault()`; keep both |
+| 3 | `e73ad6a` | `cube_bathymetry/CMakeLists.txt`, test block: GitHub's four tests against `test_ingest_stats`; keep both |
+| 4 | `7913170` | `cube_bathymetry/src/cube_bathymetry_node.hpp`, includes hunk (`build_fingerprint.h` against `coalescing_worker.h`); keep both. The rest of the file auto-merges, which is why the lifecycle placement needs a reading |
+| 5 | `31aea50`, `f874ba2` | none |
+| 6 | `fef36ef`, `ff47b98` | none |
+
+The third conflict the issue names, `coverage_assessment/package.xml`, does NOT conflict on GitHub `jazzy`: the reset gate adds one `test_depend rosgraph_msgs` line after a line `jazzy` has not changed. It conflicts only against `rolling` (where #182 made `lifecycle_msgs` a `<depend>`), so it lands in the hand merge of `jazzy` into `rolling`, together with the same two files. The issue text should say two files on `jazzy`.
+
+**Rolling build of a `jazzy`-based branch**: not a meaningful gate. The `rolling` branch carries port fixes that `jazzy` lacks (for instance the `TransformListener(*tf_buffer_, this)` in `cube_bathymetry_node.hpp:364`, and the `coverage_assessment` port of #182), so a Rolling build of a `jazzy` branch would fail or pass for reasons unrelated to the slice. Jazzy CI is the check for these pull requests. The useful Rolling check is the build and test of the result of the hand merge of `jazzy` into `rolling`, once, after slice 6 (or after each slice if the owner wants it small). The field code's own Rolling-risk spots are `test_grid_window.cpp:58,205` (`tf2_ros::StaticTransformBroadcaster`) and the new `test_depend`.
+
+### Principle Alignment
+
+| Principle | Status | Notes |
+|---|---|---|
+| Only what's needed | OK | The demo found the worker thread did not keep ingest from stalling at large grids (30,916 soundings lost once a publish took about 0.5 s). It is still an owner decision at slice 4 whether it defaults on; the plan should keep the default changeable by a one-line edit and say what the owner is shown. |
+| Keep one current design | Watch | Slice 6 changes what `area_covered` means; the `marine_interfaces` message comments (another repository) still state the old rule. Name that follow-up in slice 6's description; the owner decides the rule there. |
+| A change is not done until its consequences are updated | Watch | The `README.md` root and `coverage_assessment/README.md` carry the field docs; check they still match after the conflict resolutions on `jazzy` (60 GitHub commits touched `README.md`). |
+| Enforcement hierarchy / review of vessel code | Action needed | Slice 4 adds a thread to a vessel node, and the node file auto-merges against 22 GitHub commits that restructured configure/cleanup (`ScopeExit`, `clearBackscatterAndGainState()`, failed-configure cleanup). The plan must include re-reading the worker's quiesce and stop points (`on_deactivate`, the reset service, `releaseConfiguredEntities` before `grid_publisher_.reset()`, the destructor, reconfigure) against those new lifecycle paths, not trusting the auto-merge. |
+
+### ADR Applicability
+
+| ADR | Triggered | Notes |
+|---|---|---|
+| ADR-0013 progress.md entries | Yes | This entry; the `.agent/work-plans/` records ride in each pull request. |
+| ADR-0002 worktree isolation | Yes | Work is in the issue worktree. |
+| Others | No | No workspace infrastructure changes. |
+
+### Consequences
+
+- Each slice says `Part of #188` and carries its `.agent/work-plans/` records.
+- After the last slice, `jazzy` is merged into `rolling` by hand: the same two conflicts plus `coverage_assessment/package.xml`.
+- Slice 2 (queue depth default 5 or 100), slice 4 (`publish_thread` default) and slice 6 (drying rule) each wait for the owner's decision at their own checkpoint.
+
+### Recommendations
+
+- Correct the issue text: on current `jazzy` (`5da5db9`) two files conflict, not three. `coverage_assessment/package.xml` conflicts only in the later hand merge into `rolling`. Per slice: slice 2 the `cube_bathymetry_node.hpp` members hunk, slice 3 the `cube_bathymetry/CMakeLists.txt` test block, slice 4 the `cube_bathymetry_node.hpp` includes hunk; slices 1, 5 and 6 are clean.
+- Slice 4 (`7913170`): after resolving the includes hunk, re-read the worker's quiesce and stop points against GitHub's restructured configure and cleanup paths (`ScopeExit`, `clearBackscatterAndGainState()`, failed-configure cleanup) and say in the pull request that this was done; the auto-merge of the rest of the file is not evidence.
+- Treat Jazzy CI as the only check for the `jazzy`-based pull requests; do not run a Rolling build of them as a gate. Build and test the result of the `jazzy` into `rolling` hand merge once, and fix `test_grid_window.cpp` (`tf2_ros::StaticTransformBroadcaster`) and the `package.xml` `test_depend` there if Rolling needs it.
+- The plan may take slices 1 and 2 together to save a loop (`7f2fbdd` +429/-15, `6f2f48a` +107/-5, adjacent, one test file); the cost is that the owner's queue-depth default decision then rides in the same pull request as the clean window-frame slice and the first conflict. Slices 3 to 6 do not pair well: 3 takes the CMake conflict, 4 is the vessel-thread review, 6 is a rule decision.
+- In slice 6's description, name the `marine_interfaces` message comments that still state the old `area_covered` rule as a follow-up in that repository.
+
+### Actions
+- [ ] Slice 4 adds a thread to a vessel node, and the node file auto-merges against 22 GitHub commits that restructured configure/cleanup (`ScopeExit`, `clearBackscatterAndGainState()`, failed-configure cleanup). The plan must include re-reading the worker's quiesce and stop points (`on_deactivate`, the reset service, `releaseConfiguredEntities` before `grid_publisher_.reset()`, the destructor, reconfigure) against those new lifecycle paths, not trusting the auto-merge.
+- [ ] Correct the issue text: on current `jazzy` (`5da5db9`) two files conflict, not three. `coverage_assessment/package.xml` conflicts only in the later hand merge into `rolling`. Per slice: slice 2 the `cube_bathymetry_node.hpp` members hunk, slice 3 the `cube_bathymetry/CMakeLists.txt` test block, slice 4 the `cube_bathymetry_node.hpp` includes hunk; slices 1, 5 and 6 are clean.
+- [ ] Slice 4 (`7913170`): after resolving the includes hunk, re-read the worker's quiesce and stop points against GitHub's restructured configure and cleanup paths (`ScopeExit`, `clearBackscatterAndGainState()`, failed-configure cleanup) and say in the pull request that this was done; the auto-merge of the rest of the file is not evidence.
+- [ ] Treat Jazzy CI as the only check for the `jazzy`-based pull requests; do not run a Rolling build of them as a gate. Build and test the result of the `jazzy` into `rolling` hand merge once, and fix `test_grid_window.cpp` (`tf2_ros::StaticTransformBroadcaster`) and the `package.xml` `test_depend` there if Rolling needs it.
+- [ ] The plan may take slices 1 and 2 together to save a loop (`7f2fbdd` +429/-15, `6f2f48a` +107/-5, adjacent, one test file); the cost is that the owner's queue-depth default decision then rides in the same pull request as the clean window-frame slice and the first conflict. Slices 3 to 6 do not pair well: 3 takes the CMake conflict, 4 is the vessel-thread review, 6 is a rule decision.
+- [ ] In slice 6's description, name the `marine_interfaces` message comments that still state the old `area_covered` rule as a follow-up in that repository.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-11-30 15:01 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: issue-actions
+**Decision**: proceed
+
+Asked: "Accept the review and plan the first part, and should that part be slice 1 alone or slices 1 and 2 together?" Owner's answer: "Slices 1 and 2 together (Recommended)". So part 1 is field commits `7f2fbdd` and `6f2f48a` in one pull request, and the `soundings_queue_depth` default (5 or 100) comes to him at that pull request's publish checkpoint; the issue is delivered in five pull requests. The issue text is corrected as the review asked (two conflicting files on `jazzy`, not three). The other actions are carried into the plan for their slices.
+
+## Plan Authored
+**Status**: complete
+**When**: 2026-11-30 15:10 -05:00
+**By**: Claude Code Agent (claude-sonnet-5-5)
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `241a957`
+
+Five pull requests, each a prefix of the field branch merged with `jazzy`; part 1 (`7f2fbdd`, `6f2f48a`) is detailed: `git merge --no-ff 6f2f48a`, one conflict (node members hunk, keep both, resolution written out), field code verified in the right configure and cleanup steps, per-commit review checklists, and the owner's queue-depth evidence (5 or 100) with the one-line alternative. Jazzy CI is the only build gate (about 10 to 13 minutes, industrial_ci with ament linters); the new test needs ROS.
+
+## Plan Review
+**Status**: complete
+**When**: 2026-11-30 15:54 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: ready
+
+**Issue**: #188 — Field import: cube_bathymetry (2026-10-23), grid window, soundings queue, ingest report, publish thread, coverage reset gate and drying rule
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `241a957`
+**Branch**: `feature/issue-188`
+**Serves**: "Goals file: none registered for the project. In practice the vessel `grid` collision-avoidance window and coverage scoring; design document: none." (checked: the project keeps no goals or design file; not a finding)
+
+### Evaluation
+
+| Dimension | Verdict | Notes |
+|---|---|---|
+| Scope | Good | Part 1 = `7f2fbdd` + `6f2f48a`, as the owner settled; parts 2 to 5 noted only, by design. |
+| Issue alignment | Good | Carries every Issue Review action into its part (slice-4 lifecycle re-read, two conflicting files on `jazzy`, CI as only gate, `marine_interfaces` follow-up in part 5). |
+| File targeting | Good | Trial merge (`git merge-tree HEAD 6f2f48a`) reproduced: README.md and CMakeLists.txt auto-merge, one conflict in `cube_bathymetry_node.hpp` lines 987-1031 of the merged file, exactly the hunk described. The resolution (ScopeExit, clearBackscatterAndGainState with its own `}`, then the constants and usableQueueDepthOrDefault closing on the shared `}`) is correct. |
+| Consequences | Good | Option A edit list is complete (descriptor, comment, README row and reset paragraph, two tests). |
+| Principle alignment | Good | Hardening kept proportionate; decision left to the owner with the alternative ready. Findings 1-3 sharpen the evidence and checklists. |
+| ADR compliance | Good | ADR-0013, ADR-0002 only; met. |
+| ROS conventions | Good | Lifecycle placement verified on the merged file: `window_frame`/`grid_publish_interval` declared in on_configure (merged 425-428) before the set-parameters callback (782); subscription created at 739 with `SensorDataQoS().keep_last(n)`, released at 1088 in `releaseConfiguredEntities()`, rebuilt on reconfigure; `pingCallback` gated on ACTIVE. |
+
+### Findings
+
+1. **[Principle alignment / owner evidence] (medium)** — The tf reading is right and should go to the owner, but it understates the effect. Verified: `tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock())` (merged line 536) takes tf2's default 10 s cache; `lookupAtOrLatest` (2965) catches `tf2::ExtrapolationException` (which is what a stamp older than the oldest dynamic-segment sample raises) and retries at `tf2::TimePointZero`, i.e. the latest transform; `pingCallback` (2995) uses it at the cloud's stamp. So a cloud that waits more than about 10 s is georeferenced with the latest (current) transform. Add to the decision summary: (a) the whole latest transform is used, so heading, roll and pitch are wrong too, not just position; across a swath, a roll or heading mismatch gives wrong depths and positions growing with beam angle, worse than "2 m per second of wait"; (b) those soundings go into the CUBE hypotheses, the draft store and the collision-avoidance `grid` and stay there until a reset; (c) the risk belongs to the fallback, not to the depth: any cloud arriving more than 10 s late hits it, and it can be removed independently of the default (reject clouds older than the buffer's cache instead of using the latest, or size the cache to depth / rate). Say the decision summary is "depth plus, optionally, this guard", so the owner does not read depth 5 as the only way to avoid misplacement.
+2. **[Review checklist, 7f2fbdd] (medium)** — `grid_publish_interval` also gates `evictColdTiles()` (merged lines 3175-3184: eviction runs only when a publish is due). The validator accepts up to `kMaxTimerIntervalSeconds` = 86400 s, so a long interval silently suspends the RAM bound that ADR-0001/#70 depends on. Add to the checklist: is eviction coupled to the publish interval on purpose, and is the upper limit sane for a vessel (or should eviction run on its own cadence)? The checklist currently checks only the short end.
+3. **[Review checklist, 7f2fbdd] (minor)** — The checklist covers a `window_frame` that never appears on TF but not a valid frame set by mistake on a vessel (e.g. `map` or a static survey-area frame in a vessel launch): the collision-avoidance window then stays fixed while the hull leaves it, with no warning. Add: is the centre frame logged at configure, and does the README say not to set `window_frame` on a node whose `grid` feeds collision avoidance for one hull?
+4. **[Loose ends] (minor)** — `ROS_DOMAIN_ID` 87: not three tests but every test using `CUBE_ISOLATED_TEST_ENV` (test_node_lifecycle, test_grid_window, test_reset_cube_nodes and the pytests at merged CMakeLists lines ~571-597) share it. ctest runs one package's tests serially, and industrial_ci's colcon test is sequential by default (`PARALLEL_TESTS` unset in `ci.yml`), so there is no collision in CI; close this loose end with that reason. `read_only` for `window_frame` / `grid_publish_interval`: the README table already has a "When read: configure" column, so the doc half is done; leave read_only as the owner's follow-up, honestly left.
+5. **[Verification] (minor)** — CI description verified against `.github/workflows/ci.yml`: one job, `ros-industrial/industrial_ci@master`, ubuntu-24.04, `ROS_DISTRO: jazzy`, GHCR image, `upstream.repos`, ccache; no extra test args. Recent pull_request runs took 10.5 to 18 minutes (the 2026-11-23 part-1 backport ran ~18 min), so "10 to 13" is a little low. Also `jazzy` has no branch protection (API: "Branch not protected"), so CI passing is not enforced at merge; the host must check it before `merge_pr.sh`.
+6. **[Owner evidence arithmetic] (nit)** — Tables check out (staleness = depth / rate; 32 B x beams per cloud). The depth-10000 column mixes units slightly (256 beams: 78 MiB, 512: 156 MiB, shown as 80 and 160); harmless.
+
+### Summary
+
+The plan is ready. The trial merge, the conflict resolution and the lifecycle placement all hold on the merged file. The tf reading is correct (10 s default cache in this node; older clouds get the latest pose). Finding 1 should be folded into the PR's decision summary so the owner sees the full effect and that a guard separate from the depth exists. Findings 2 and 3 add real CA/RAM risks to the review checklist.
+
+### Recommended Actions
+
+- [ ] Fold finding 1 (attitude too, permanence, CA grid, guard independent of depth) into the `## Decision summary` of the part 1 pull request.
+- [ ] Add to the `7f2fbdd` checklist: eviction coupled to `grid_publish_interval` and the 86400 s upper limit (finding 2); a valid but wrong `window_frame` on a vessel (finding 3).
+- [ ] Close the domain-87 loose end with the serial-test reason; record `read_only` as left to the owner (finding 4).
+- [ ] Before merge, confirm CI passed by hand (no branch protection on `jazzy`); expect 10 to 18 minutes (finding 5).
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-11-30 16:45 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: plan
+**Decision**: proceed
+
+Asked: "Proceed to implementation with F2 to F6 given to the implementer as corrections?" Owner's answer: "Proceed (Recommended)". Asked also: "Should this pull request also add a guard that drops a sounding cloud older than the transform history, with a counted warning, instead of placing it with the latest transform?" Owner's answer: "Add the guard here (Recommended)". So the implementation adds, as a follow-up commit with a test, a guard in the ping path: a cloud whose stamp is older than the tf buffer's history is dropped and counted, not georeferenced with the latest transform. The `soundings_queue_depth` default (5 or 100) is still his at the publish checkpoint.
+
+## Implementation
+**Status**: complete
+**When**: 2026-11-30 16:54 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Branch**: feature/issue-188 at `728be5b`
+
+Part 1 only (`7f2fbdd`, `6f2f48a`).
+
+- `e6f2703`: merge of field `6f2f48a` (brings `7f2fbdd`), hashes kept. One conflict in `cube_bathymetry_node.hpp`, resolved as planned: `ScopeExit`, `clearBackscatterAndGainState()` with its own `}`, then the queue-depth constants and `usableQueueDepthOrDefault()` on the shared `}`. `soundings_queue_depth` default stays 100 (the owner decides 5 or 100 at publish).
+- `5eac06a`: configure logs the `grid` window centre (frame, whether it follows the vessel, radius, interval); README warns not to set `window_frame` on a node whose `grid` feeds collision avoidance for one hull (plan review finding 3).
+- `728be5b`: the owner's guard. Ping path uses `lookupForPing`: after an extrapolation failure it compares the cloud stamp with the chain's latest common time (the `TimePointZero` lookup's stamp); at least `getCacheLength()` (10 s) behind means the pose was pruned, so the cloud is dropped, counted (`pings_dropped_older_than_tf_history_`) and a 5 s throttled WARN names how far behind, the buffer length and the total. Newer stamps, start-up stamps less than one cache length behind, and static-only chains keep the old behaviour; other `lookupAtOrLatest` callers unchanged. Verified against geometry2 `jazzy` source (tf2 `cache.cpp`, `buffer_core.cpp/.hpp`, fetched read-only from GitHub) and Rolling headers. Three tests in `test_grid_window.cpp`; README paragraph under Soundings ingest.
+- Draft review: defaults keep today's behaviour (tests confirm); the coherence WARN depends on radius only, so it covers either centre; eviction is LRU, so a fixed whole-area window larger than `max_resident_tiles` can evict window tiles (with `draft_dir`), but the configure WARN says so. Not fixed here, reported as proposed issue text: eviction is gated by `grid_publish_interval` (up to 86400 s suspends the RAM bound), and a backward stamp jump stops publish and eviction until stamps catch up (a naive fix is wrong for a multi-vessel node whose clocks differ). `read_only` for the two window parameters left to the owner (README already says "configure"). Domain 87: no change (serial tests).
+- Local check (Rolling, not a gate): `build.sh` fails only at `test_grid_window.cpp` line 185, `StaticTransformBroadcaster(helper_)`, the Rolling port issue the plan predicted; branch not patched. The node and `test_node_lifecycle` targets build; `test_node_lifecycle` passes. A scratch copy of `test_grid_window.cpp` with the one-line Rolling fix (not committed) ran 18/18 OK, and a mutation that disables the guard fails the old-cloud test. ament_uncrustify and ament_cpplint are clean on both changed files.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-11-30 19:17 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: changes-requested
+
+**Branch**: feature/issue-188 at `b8df1b3`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: ~1060 lines; new safety-relevant ingest guard on the collision-avoidance node's ping path)
+**Must-fix**: 1 | **Suggestions**: 6
+**Round**: 1 | **Ship**: continue — round 1: 1 must-fix; first round always re-reviews after fixes
+
+Specialists: static (cppcheck clean on node header and test; ament linters per implementer), governance, plan drift (none: merge resolution and lifecycle placement match plan steps 1-3), Claude adversarial (fresh subagent), cross-model gemini + codex (both complete). Rolling: `cube_bathymetry_node` target up to date at this HEAD; tests not re-run. tf2 semantics read from geometry2 `jazzy` (buffer_core.cpp getLatestCommonTime, cache.cpp pruneList/insertData, buffer_core.hpp:314 getCacheLength, exceptions.hpp). No Jazzy compile concern found.
+
+Not findings (deferred/owned by the owner per handoff): eviction tied to the publish cadence and the 86400 s cap (codex 2); read_only for window_frame/grid_publish_interval; a future-stamped cloud pinning `last_grid_publish_time_` (codex 3, gemini 2) is the same cursor mechanism as the drafted backward-jump follow-up: add that case to it.
+
+### Findings
+- [x] (must-fix) Stale-cloud guard keeps clouds whose pose was pruned when the chain has two or more dynamic edges at different rates (or a sparse/jittery pose source): `TimePointZero` gives min(latest) over edges, so a cloud that failed backward on the fast edge passes `behind < cache` and is placed with the latest common pose, up to ~cache length wrong. Not a regression vs the old fallback, but the owner's rule ("older than the history: drop") is not met and the doc comment's "less than one cache length older = start-up" over-claims. Decide per edge (e.g. `tf2::BackwardExtrapolationException`, present on Jazzy and Rolling, plus the newest edge's latest, or walk the chain), fix comment and README paragraph, add a two-edge test (dynamic earth->odom lagging, dynamic odom->base_link, static sensor child) — `cube_bathymetry/src/cube_bathymetry_node.hpp:3052` (Claude adversarial, gemini 1, codex 1)
+- [x] (suggestion) Clock skew of at least the cache length between sonar and pose hosts now drops every cloud (old code placed them near-correctly with the latest pose); the WARN blames "falling behind": name clock skew as the other cause — `cube_bathymetry/src/cube_bathymetry_node.hpp:3087`
+- [x] (suggestion) A `window_frame` that never resolves (typo, missing static broadcaster) publishes the full resident set forever (dense bounding box of possibly far-apart tiles); for an explicitly set frame consider withholding the window or a louder, distinct WARN — `cube_bathymetry/src/cube_bathymetry_node.hpp:1550` (codex 4)
+- [x] (suggestion) README delivery bound "at most one interval plus one ping period" holds only with continuous pings, successful publishes and monotonic stamps (pings stop, skipped publish still advances the cursor, future stamp); state it as a cadence in message stamps with those conditions — `README.md:93` (codex 6, adversarial 5)
+- [x] (suggestion) A fixed window covered by the budget can still lose tiles to eviction when boats survey outside it (eviction ranks by activity sheet-wide); say so beside the coherence note — `README.md:95` (codex 5)
+- [x] (suggestion) Tests: `StaticWindowFrameFixesTheWindowAndIgnoresTheVessel` can pass on an empty grid at (0,0) (assert non-zero extent or move `demo_survey` off `demo_map`); `StaticChainIsNeverDroppedAsOld` passes by construction (the mixed dynamic-base_link/static-sensor case is untested) — `cube_bathymetry/test/test_grid_window.cpp:338` (gemini 3, adversarial 6)
+- [x] (suggestion) Pre-existing, propose an issue: the latest-transform fallback has no forward age limit, so a stopped pose source places every new cloud (and freezes the window) at the last pose indefinitely — `cube_bathymetry/src/cube_bathymetry_node.hpp:3029` (adversarial 3) (deferred: pre-existing; proposed follow-up issue text in the Implementation entry, not opened (host decides))
+
+## Implementation
+**Status**: complete
+**When**: 2026-11-30 19:29 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `f94ff4e`
+**Addressed**: Local Review (Pre-Push) at `b8df1b3` (2026-11-30 19:17 -05:00)
+**Commits**: 3137fd7, 1b863d3, cdc2613, e20747e, 15d8b13, 4f329a1, f94ff4e
+
+### Actions
+- [x] (must-fix) stale-cloud guard decided per transform — `cube_bathymetry/src/cube_bathymetry_node.hpp` lookupForPing (3137fd7). `tf2::BackwardExtrapolationException` at the stamp: drop. Any other `tf2::ExtrapolationException` (forward, or a one-sample edge: `NoDataForExtrapolationException`): look up at `TimePointZero`; latest common time after the stamp: drop (the failing edge has no sample at or before it); before it: latest-transform fallback as before. Backward on one edge and forward on another is never placed (the lookup at C fails too). Start-up decided: a cloud before the first pose sample is dropped (tf2 cannot tell pruned from never received; neither has a pose); one count, the WARN names both causes; existing start-up test renamed `NewerCloudKeepsTheFallbackAndStartUpCloudIsDropped` and now expects the drop. New tests `SinglePoseSampleDecidesBySide`, `CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain` (lagging dynamic earth->dyn_odom, current dyn_odom->dyn_base, static dyn_base->dyn_sonar). Doc comment and README paragraph rewritten. Verified on geometry2 `jazzy` (read-only): tf2 cache.cpp findClosest, buffer_core.cpp walkToTopParent/lookupTransform/getLatestCommonTime, static_cache.cpp, exceptions.hpp, tf2_ros buffer.cpp; `rolling` branch and Rolling's installed tf2/exceptions.hpp the same.
+- [x] (suggestion) WARN names clock skew between sonar and pose hosts — `cube_bathymetry/src/cube_bathymetry_node.hpp`, `README.md` (1b863d3)
+- [x] (suggestion) unresolved explicit `window_frame`: distinct ERROR (5 s throttle) saying the full resident set is published until it resolves; published content unchanged — `cube_bathymetry/src/cube_bathymetry_node.hpp` publishCaGrid, `README.md` (cdc2613)
+- [x] (suggestion) README publish bound restated as a cadence in message stamps with its conditions — `README.md` (e20747e)
+- [x] (suggestion) README: a covered fixed window can still lose tiles to eviction — `README.md` (15d8b13)
+- [x] (suggestion) tests: fixed-window grid must have non-zero extent; mixed dynamic/static chain covered by the new two-edge test — `cube_bathymetry/test/test_grid_window.cpp` (4f329a1)
+- [x] (suggestion) forward age limit on the latest fallback — `cube_bathymetry/src/cube_bathymetry_node.hpp` (deferred: pre-existing; follow-up issue text proposed to the host, with the eviction-gated-by-publish and stamp-jump items, not opened) (f94ff4e)
+
+### Checks (Rolling, not a gate; Jazzy CI is)
+- `make -j4 cube_bathymetry_node test_node_lifecycle` in sensors_ws/build/cube_bathymetry: built; `test_node_lifecycle`: `[  PASSED  ] 68 tests.`
+- Scratch copy of test_grid_window.cpp with the one-line Rolling fix `(*helper_)`, compiled from the build's compile/link commands, never committed and deleted: `[==========] 20 tests from 3 test suites ran.` `[  PASSED  ] 20 tests.`
+- Mutation restoring the old rule (no Backward catch, drop only at >= cache length): `NewerCloudKeepsTheFallbackAndStartUpCloudIsDropped`, `SinglePoseSampleDecidesBySide` and `CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain` FAIL; scratch header deleted.
+- ament_uncrustify and ament_cpplint clean on both changed source files.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-11-30 19:36 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: changes-requested
+
+**Branch**: feature/issue-188 at `b13afb0`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: whole-branch diff ~1240 lines; safety-relevant ingest guard on the collision-avoidance node's ping path; fix round reviewed at the whole-diff tier)
+**Must-fix**: 1 | **Suggestions**: 2
+**Round**: 2 | **Ship**: recommended — round 2: 1 mechanical must-fix (prev 1), not rising; fix and ship rather than another full round
+
+Specialists: static (ament_uncrustify, ament_cpplint, cppcheck on the node header and test: clean), governance, plan drift (none beyond the owner-requested guard, recorded at the plan checkpoint), adversarial by the lead (the round's focus: lookupForPing; not a separate fresh subagent this round), cross-model gemini + codex (both complete, EXIT=0). Rolling, not a gate: `make -j4 cube_bathymetry_node test_node_lifecycle` built, `test_node_lifecycle` 68 passed; scratch copy of test_grid_window.cpp with the one-line `(*helper_)` Rolling fix, compiled from the build's flags, 20 of 20 passed, scratch deleted. Jazzy not compiled here; no Jazzy compile concern found (`BackwardExtrapolationException`, `NoDataForExtrapolationException` in jazzy exceptions.hpp; `getCacheLength()` at jazzy buffer_core.hpp:314; lookupTransform throws by error code, buffer_core.cpp:806-818).
+
+tf2 spot-check (geometry2 `jazzy`, read-only): cache.cpp findClosest gives NoData for one stored sample at any other stamp, Backward for two or more and a stamp before the oldest, Forward after the newest; pruneList is relative to that edge's own newest. getLatestCommonTime takes min over non-static edges' newest (StaticCache returns TimePointZero, skipped). Both facts the rule rests on hold.
+
+Guard on ordinary inputs (handoff questions): (a) a pose a few hundred ms late is forward on the pose edge, so C < stamp and the fallback is kept; confirmed. Drops in a healthy boat are limited to clouds processed after a pose edge's first (or first-after-a->10 s-gap) sample but stamped before it: at start-up, the clouds stamped within the first fix's delivery latency (at 20 Hz and 300 ms, about 6), once per start and once per pose outage longer than the cache length. Clouds that arrive before any pose exists were already dropped by the old code (no transform). A pose that publishes once and again much later: clouds in between get the frozen-pose fallback (pre-existing, the drafted follow-up); when the second sample arrives after >10 s, only the clouds still queued that predate it are dropped. (b) A slow dynamic edge with one sample newer than the stamp drops only clouds stamped before that sample: a blip at each new sample of an edge slower than the cache length, not persistent. The field chain (mru_transform: earth->map, map->odom, map->base_link_north_up at position stamps; base_link_north_up->base_link at orientation stamps) has no such edge. (c) `earth` is the lookup target and the root of that chain; the argument needs only that earth is an ancestor of the cloud frame, which holds.
+
+Cross-model items judged not findings: eviction gated by grid_publish_interval and the 86400 s cap (gemini 2, codex 2: deferred, owner knows); unresolved window_frame publishing the full resident set (codex 3: round-1 suggestion decided as a distinct ERROR; same full-set fallback as before the first vessel fix); have_vessel_pos_ kept across reconfigure (gemini 5: false, adoptSession clears it at configure, node.hpp:2532); domain 87 (codex 5: closed at plan review, serial tests); read_only (gemini 6: owner's). Zero-stamped cloud (gemini 3, codex 4): stamp 0 is TimePointZero, so the latest pose is used; pre-existing (old lookupAtOrLatest did the same), not an ordinary input; add to the drafted follow-up, not a finding here.
+
+### Findings
+- [x] (must-fix) Race between the two lookups: the TransformListener has its own spin thread (make_transform_listener.hpp:63), so a pose sample newer than the stamp can land between the forward-failing lookup at the stamp and the TimePointZero lookup; C > stamp then classifies an interpolable fresh cloud as older than history, drops it, counts it and logs a WARN pointing at time sync. Every cloud in the ordinary #36 case (pose slower than sonar) enters this window. Fix: when the first failure was not Backward and C > stamp, retry the lookup at the stamp once and use it if it succeeds — `cube_bathymetry/src/cube_bathymetry_node.hpp:3084` (gemini 1, codex 1, lead)
+- [x] (suggestion) The mixed-chain test's 1018 s cloud asserts only the drop counter, which a `kNone` regression also passes; assert ingest (an untouched tile, or an ingest counter) — `cube_bathymetry/test/test_grid_window.cpp:551` (gemini 4, codex 6, lead)
+- [x] (suggestion) Add a zero-stamped cloud (stamp 0 = TimePointZero, placed at the latest pose, also bypasses the publish throttle while the cursor is 0) to the drafted follow-up issue text — `cube_bathymetry/src/cube_bathymetry_node.hpp:3065` (gemini 3, codex 4) (deferred: pre-existing (the old lookupAtOrLatest did the same); added to the drafted follow-up issue text, restated in the Implementation entry, not opened (host decides))
+
+Start-up consequence for the owner (publish checkpoint): clouds stamped before the pose source's first sample but processed after it arrives are now dropped and counted, where the old code placed them with the first pose; in practice the few clouds in flight within the first fix's delivery latency (about 6 at 20 Hz and 300 ms), once per node start and again after any pose outage longer than 10 s.
+
+Note: cross-model left untracked review-gemini-*.md and review-codex-*.md in this folder.
+
+## Implementation
+**Status**: complete
+**When**: 2026-11-30 20:04 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `f6d3e22`
+**Addressed**: Local Review (Pre-Push) at `b13afb0` (2026-11-30 19:36 -05:00)
+**Commits**: 4ccd630, 5f1823d, 98749c2, f6d3e22
+
+### Actions
+- [x] (must-fix) race between the two lookups — `cube_bathymetry/src/cube_bathymetry_node.hpp` lookupForPing / decidePingTransform, `README.md`, `cube_bathymetry/test/test_grid_window.cpp` (4ccd630). The decision is factored into a static template `decidePingTransform(lookup, stamp, out, behind_s)` (lookup(false) at the stamp, lookup(true) at `tf2::TimePointZero`); lookupForPing passes a lambda over `tf_buffer_`. When the first failure was not `tf2::BackwardExtrapolationException` and the latest common time C is after the stamp, the lookup at the stamp is retried once. Retry succeeds: that transform (at the cloud's own stamp) is used, kFound. Retry throws backward: dropped (stamp before an edge's oldest sample). Retry throws anything else (an edge still holding one sample, now after the stamp: NoData; buffer cleared meanwhile): the existing rule, dropped, since C is after the stamp. The latest transform is held in its own variable and copied to `out` only on the C-before-stamp fallback, so `out` is written only on kFound: no path returns a transform from the wrong time. New test `PoseArrivingBetweenTheLookupsIsNotMistakenForAnOldCloud` drives the real node tf buffer through a lookup that adds the newer sample right after the first lookup fails (the race's interleaving, deterministically): found, 3 lookups, `out` stamped at the cloud's stamp; plus backward-first (dropped, no retry, 2 lookups) and one sample after the stamp (retry fails, dropped, 3 lookups). It proves the decision under that interleaving with tf2's real exceptions; it does not exercise the listener thread itself or prove anything about tf2_ros::Buffer's locking (each lookup is atomic in tf2; a sample landing between C and the retry only makes the retry succeed, and one landing after a C-before-stamp result leaves the previous behaviour, the latest transform).
+- [x] (suggestion) mixed-chain 1018 s cloud must be ingested — `cube_bathymetry/test/test_grid_window.cpp` (98749c2): it goes through a second static mount at site B and must raise the resident tile count above the earlier clouds'.
+- [x] (suggestion) zero-stamped cloud — `cube_bathymetry/src/cube_bathymetry_node.hpp` (deferred: pre-existing (the old lookupAtOrLatest did the same); added to the drafted follow-up issue text below, not opened (host decides)) (f6d3e22)
+
+### Proposed follow-up issue (not opened)
+Title: cube_bathymetry: stale-pose and stamp-cursor edge cases on the ping path
+1. The latest-transform fallback has no forward age limit: a stopped pose source places every new cloud (and freezes the `grid` window) at the last pose indefinitely. Proposed: a forward age limit (parameter) beyond which the cloud is dropped and counted like the old-cloud guard.
+2. Eviction is gated by `grid_publish_interval` (evictColdTiles runs only when a publish is due); the validator accepts up to 86400 s, which suspends the RAM bound of ADR-0001/#70. Proposed: run eviction on its own cadence, or cap the interval.
+3. `grid_publish_interval` compares message stamps against `last_grid_publish_time_`: a backward stamp jump (bag replay loop, sim clock restart) stops publish and eviction until stamps catch up, and a future-stamped cloud pins the cursor ahead the same way. A naive fix (reset on any backward step) is wrong for a multi-vessel node whose clocks differ.
+4. A zero-stamped cloud: stamp 0 equals `tf2::TimePointZero`, so lookupForPing's first lookup returns the latest transform and the cloud is placed at the latest pose, whatever its real time; and while the cursor is 0 (`last_grid_publish_time_.nanoseconds() == 0`) every zero-stamped cloud bypasses the publish throttle (it publishes and sets the cursor to 0 again). Proposed: drop and count a zero-stamped cloud.
+
+### Checks (Rolling, not a gate; Jazzy CI is)
+- `make -j4 cube_bathymetry_node test_node_lifecycle` in sensors_ws/build/cube_bathymetry: built; `test_node_lifecycle`: `[  PASSED  ] 68 tests.`
+- Scratch copy of test_grid_window.cpp with the one-line Rolling fix `(*helper_)`, compiled from the build's flags, `ROS_DOMAIN_ID=87`, never committed and deleted: `[==========] 21 tests from 3 test suites ran.` `[  PASSED  ] 21 tests.`
+- Mutations (scratch headers, deleted): retry disabled fails `PoseArrivingBetweenTheLookupsIsNotMistakenForAnOldCloud`; fallback returning kNone fails `CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain` at the new ingest assertion (and `NewerCloudKeepsTheFallbackAndStartUpCloudIsDropped`).
+- ament_uncrustify and ament_cpplint clean on cube_bathymetry_node.hpp and test_grid_window.cpp. Jazzy not compiled here; tf2 names used are unchanged from the previous round (`tf2::BackwardExtrapolationException`, `tf2::ExtrapolationException`, `tf2::TransformException`, `tf2::TimePointZero`, `tf2_ros::Buffer::lookupTransform` with `rclcpp::Time` and `tf2::TimePoint`).
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-11-30 20:12 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+
+**Branch**: feature/issue-188 at `7880bbc`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: whole-diff classification, 1437 lines over 6 files, safety-relevant collision-avoidance output; round 3 scoped to 4ccd630 and 98749c2)
+**Must-fix**: 0 | **Suggestions**: 1
+**Round**: 3 | **Ship**: recommended — no must-fix findings; remaining suggestion can be applied or tracked
+
+Traced every path through `decidePingTransform`: kFound comes only from a lookup at the stamp (first or retry) or from `out = latest` when C is at or before the stamp; a cloud inside every edge's history succeeds on the first lookup; at most one retry, no loop; every tf2 exception (Lookup, Connectivity, InvalidArgument, extrapolation subclasses) is caught, non-extrapolation on the first lookup gives kNone exactly as the base `lookupAtOrLatest`; a non-extrapolation failure on the retry is dropped and counted as older (rare, buffer-clear only). Healthy boat: identical to base except a pose arriving between the lookups now interpolates at the stamp. Verified on Rolling: `make -j4 cube_bathymetry_node test_node_lifecycle` builds (no new warnings), `test_node_lifecycle` 68 passed; a scratch copy of `test_grid_window.cpp` (Rolling `(*helper_)` fix only, deleted after) compiled with `-std=gnu++17 -Wall -Wextra -Wpedantic` (GCC 15; no GCC 13 here) and passed 21 with `ROS_DOMAIN_ID=87`. Jazzy CI is the gate. Cross-model (gemini, codex) completed; their remaining findings were settled/deferred items (read_only window params, unresolved window_frame full set, zero-stamped clouds, stamp jumps, eviction gated by publish interval), a false positive (`have_vessel_pos_` is reset at cube_bathymetry_node.hpp:2532), or pre-existing test-fixture timing outside this round's scope.
+
+### Findings
+- [ ] (suggestion) README says "A WARN on every cloud" where the WARN is throttled to one per 5 s two lines later; say "a steady WARN" — `README.md:134` (gemini 5)
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-11-30 20:19 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: publish
+
+Asked: "Publish now (push and open the pull request to `jazzy`), with F1 fixed in the first round after CI?", with the guard's start-up consequence stated (clouds stamped before the pose source's first sample are now dropped and counted: about 6 at 20 Hz with 300 ms of latency, once per node start and after a pose outage over 10 s). Owner's answer: "Publish (Recommended)", so the start-up drop stands. Asked: "Which default should `soundings_queue_depth` have?" Owner's answer: "100, as the field commit (Recommended)". Asked whether to open the follow-up issue (no forward age limit on the latest-transform fallback; eviction gated by the publish interval; backward or future stamp jumps; zero-stamped clouds); owner's answer: "Open it (Recommended)". Opened as 189. Round 3's one suggestion (README "A WARN on every cloud" where it is throttled) is fixed in the first round after CI.
+
+## Integrated Review
+**Status**: complete
+**When**: 2026-11-30 20:32 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Reviews-read**: none
+
+**PR**: #190 at `9164346`
+**Sources**: 2 (Local Review (Pre-Push) @ `7880bbc` (covers 9164346 via bookkeeping), CI rollup). Outside reviewer: none; no hosted review and no conversation comment on the pull request, and Copilot was not requested because it answered today on another of the owner's pull requests that it could not review ("insufficient remaining quota").
+**Cross-source confirmations**: 0
+**CI**: all-pass
+
+CI: `ROS 2 Jazzy (industrial_ci)` passed in 11m22s at 9164346 (run 46552510937), the first Jazzy compile of the merged node, the stale-cloud guard and the field's `test_grid_window.cpp`. Package ctest: `100% tests passed, 0 tests failed out of 54`; summary `2174 tests, 0 errors, 0 failures, 160 skipped`. `test_grid_window` itself ran on Jazzy (ctest `2/54 Test #2: test_grid_window ... Passed 15.81 sec`): `[==========] 21 tests from 3 test suites ran.` (12 GridWindow, 5 GridWindow/GridPublishIntervalFallback, 4 GridWindow/SoundingsQueueDepthFallback), `[  PASSED  ] 21 tests.`, among them `GridWindow.CloudBeforeOneTransformsHistoryIsDroppedInAMixedChain` OK (393 ms) and `GridWindow.PoseArrivingBetweenTheLookupsIsNotMistakenForAnOldCloud` OK (316 ms). So the guard's tests pass on Jazzy, matching the 21 run on Rolling in round 3.
+
+Owner decisions at the publish checkpoint stand (not findings): `soundings_queue_depth` defaults to 100; the start-up drop stands; the follow-up is #189. The one suggestion is still present at the head (`README.md` lines 133-134 read "A WARN on every cloud with a steady ..."); the owner decided it is fixed in the first round after CI.
+
+### Findings
+- [x] (suggestion, Local Review (Pre-Push) @ `7880bbc`, covers head via bookkeeping) README says "A WARN on every cloud" where the WARN is throttled to one per 5 s two lines later; say "a steady WARN" — `README.md:134`
+
+### False positives
+None.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-11-30 20:42 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: findings
+**Decision**: address
+
+Not asked again: the owner answered this at the publish checkpoint, before the pull request existed. Asked then: "Publish now (push and open the pull request to `jazzy`), with F1 fixed in the first round after CI?" His answer: "Publish (Recommended)". CI has since passed on `9164346` (Jazzy: `test_grid_window` 21 of 21, the package's 54 of 54, 2174 tests in the run with 0 failures). The one open box of the Integrated Review is F1: the README says "A WARN on every cloud" where the WARN is throttled.
+
+## Implementation
+**Status**: complete
+**When**: 2026-11-30 20:42 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**PR**: #190 at `8abcfa7`
+**Addressed**: Integrated Review at `9164346` (2026-11-30 20:32 -05:00)
+**Commits**: 8abcfa7
+
+### Actions
+- [x] README said "A WARN on every cloud" where the stale-cloud WARN is throttled to one per 5 s; now "A steady WARN with a constant "s before the latest transform" points at time sync." — `README.md:133-134`
+
+### Notes
+- Re-read the whole stale-cloud paragraph (`README.md:117-141`) against `decidePingTransform` and `pingCallback` (`cube_bathymetry/src/cube_bathymetry_node.hpp:3086-3177`): per-transform decision from tf2's backward exception, one retry of the stamp lookup when the latest common time is after the stamp, drop of a cloud stamped before the first pose, latest-transform fallback kept only for a stamp at or after the latest transform, WARN throttle 5000 ms naming seconds behind, buffer length and dropped count, static chains never dropped. Nothing else in the paragraph is untrue; no further change.
+- README-only change: no build or test run; CI runs after the host's push.
+
+## Local Review
+**Status**: complete
+**When**: 2026-11-30 20:57 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+
+**PR**: #190 at `4a7e336`
+**Depth**: Deep (reason: cold read, cross-model only: codex, per handoff)
+**Must-fix**: 0 | **Suggestions**: 1
+
+Codex ran alone (EXIT=0), given the title, URL and diff only. Its four findings, judged by the lead: three restate known, owner-decided or #189-tracked items and one part of the first is new. CI on `4a7e336`: ROS 2 Jazzy (industrial_ci) pass, 13m10s (run 46555600563). The README sentence from `8abcfa7` matches the code: the drop WARN is `RCLCPP_WARN_STREAM_THROTTLE(..., 5000, ...)` and carries "s before the latest transform".
+
+### Findings
+- [ ] (suggestion) NEW: `grid_publish_interval` also gates `~/tiles` dirty-tile publication (`publishBounded` -> `publishDirtyTiles`) and eviction, but its README row and the configure comment describe only `grid`; say that it sets the `~/tiles` cadence too — `README.md:93`, `cube_bathymetry/src/cube_bathymetry_node.hpp:3351`
+- [x] (known, #189) Codex must-fix 1: eviction gated by the publish interval, up to 86400 s — `cube_bathymetry/src/cube_bathymetry_node.hpp:3351`
+- [x] (known, owner decision) Codex must-fix 2: unresolved explicit `window_frame` projects the full resident set (Codex adds that far-apart tiles make a large dense allocation) — `cube_bathymetry/src/cube_bathymetry_node.hpp:1567`
+- [x] (known, #189) Codex must-fix 3: zero-stamped clouds bypass the guard and the publish cursor — `cube_bathymetry/src/cube_bathymetry_node.hpp:3150`
+- [x] (known, left to owner) Codex suggestion 4: `window_frame`/`grid_publish_interval` writable at runtime but read at configure — `cube_bathymetry/src/cube_bathymetry_node.hpp:428`
+
+## Integrated Review
+**Status**: complete
+**When**: 2026-11-30 20:59 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Reviews-read**: none
+
+**PR**: #190 at `4a7e336`
+**Sources**: 2 (Local Review @ `4a7e336`, cold read, cross-model only: codex; CI rollup). Outside reviewer: none; no hosted review and no conversation comment on the pull request, and Copilot was not requested because it answered today on another of the owner's pull requests that it could not review ("insufficient remaining quota").
+**Cross-source confirmations**: 0
+**CI**: all-pass
+
+CI: `ROS 2 Jazzy (industrial_ci)` passed in 13m10s at `4a7e336` (run 46555600563), confirmed with `gh pr checks 190`. The prior round's one suggestion (README "A WARN on every cloud") was fixed in `8abcfa7` and ticked; the Local Review (Pre-Push) @ `7880bbc` is stale for this head and its finding was already ruled on in the Integrated Review at `9164346`. Known and not a finding: Codex's memory-size angle on an unresolved explicit `window_frame` (two small patches 10 km apart project to roughly 800 MB of float layers at 1 m), which the owner may want to weigh; the full-resident-set fallback itself is an owner decision. Items already in #189 (no forward age limit on the latest-transform fallback, eviction gated by the publish interval, backward or future stamp jumps, zero-stamped clouds) are not re-listed.
+
+The one suggestion is valid: in `pingCallback` the `grid_publish_interval_s_` gate calls `publishBounded()`, which runs both `publishCaGrid` and `publishDirtyTiles` (the `~/tiles` publisher, node line 562), then `evictColdTiles()`; the README row (line 93) and the configure comment (node lines 419-423) say only `grid`. Left open for the owner: fix here or add to #189.
+
+### Findings
+- [x] (suggestion, Local Review @ `4a7e336`) `grid_publish_interval` also gates `~/tiles` dirty-tile publication (`publishBounded` -> `publishDirtyTiles`) and eviction, but its README row and the configure comment describe only `grid`; say that it sets the `~/tiles` cadence too — `README.md:93`, `cube_bathymetry/src/cube_bathymetry_node.hpp:419` (deferred: carried to issue 189 (owner, merge answer))
+
+### False positives
+None.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 07:48 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: findings
+**Decision**: merge
+
+Asked: "Merge pull request 190 into `jazzy` with a merge commit, with F1 and F2 added to follow-up issue 189 as a comment?" (F1: `grid_publish_interval` also sets the `~/tiles` cadence but the README row and the configure comment describe only `grid`; F2: an unresolved explicit `window_frame` publishes the whole resident set as one dense grid, roughly 800 MB for two small patches 10 km apart at 1 m), with CI passing on `4a7e336`, Copilot not requested (out of quota), and the Codex cold read approved. Owner's answer: "Merge; carry F1 and F2 to issue 189 (Recommended)". Posted on issue 189 as a comment. Issue 188 stays open: four parts remain.
