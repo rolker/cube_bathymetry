@@ -343,9 +343,14 @@ TEST_F(GridWindow, StaticWindowFrameFixesTheWindowAndIgnoresTheVessel)
   startNode({rclcpp::Parameter("window_frame", std::string("demo_survey"))});
   EXPECT_EQ(CubeBathymetryTestAccess::windowCentreFrame(*node_), "demo_survey");
 
-  ping("sensor_b", kLonB, 10.0);      // publishes; B is outside the window: no cells
+  ping("sensor_b", kLonB, 10.0);      // B is outside the window: nothing to publish
+  const auto before_a = grids_.size();
   ping("sensor_a", kLonA, 20.0);      // publishes A's tiles
-  ASSERT_FALSE(grids_.empty());
+  ASSERT_GT(grids_.size(), before_a) << "A's data is in the window: a grid is published";
+  // The window and the map origin are both at A, so the position alone would also
+  // match an empty grid at (0, 0): the grid must hold A's cells.
+  EXPECT_GT(grids_.back()->info.length_x, 0.0);
+  EXPECT_GT(grids_.back()->info.length_y, 0.0);
   double x = 0.0, y = 0.0;
   latestPosition(x, y);
   EXPECT_LT(distance(x, y, 0.0, 0.0), 200.0) << "the window is at A whatever the vessel does";
@@ -355,6 +360,8 @@ TEST_F(GridWindow, StaticWindowFrameFixesTheWindowAndIgnoresTheVessel)
   const auto count = grids_.size();
   ping("sensor_a", kLonA, 30.0);
   ASSERT_GT(grids_.size(), count);
+  EXPECT_GT(grids_.back()->info.length_x, 0.0);
+  EXPECT_GT(grids_.back()->info.length_y, 0.0);
   latestPosition(x, y);
   EXPECT_LT(distance(x, y, 0.0, 0.0), 200.0) << "a moved vessel must not move the window";
 }
