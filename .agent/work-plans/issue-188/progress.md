@@ -599,3 +599,17 @@ Scope: round 2's fixes. `1838a3f`: `period()` cannot divide by zero or fall back
 
 ### Findings
 - [ ] (suggestion) A single lost cloud on a jittery source is often missed: an interval of 2 T against a cut of 1.8 x the upper quartile. Simulated, one lost cloud at 10 Hz is detected 2000/2000 at +-0.05 T uniform stamp jitter, 1660/2000 at +-0.1 T, 1190/2000 at +-0.15 T, and 867/2000 at +-0.2 T (bursts of 2 or more are seen). This behaviour predates this round, and it affects only sources without sequence numbers. Round 2's entry said one lost cloud was counted exactly; that holds only for small jitter. Add it to the README's "What it cannot tell" — `README.md` (est. missing by stamp gaps)
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 10:21 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: proceed
+
+Part 2. Round 3 of the pre-push review approved the branch (0 must-fix, 1 suggestion). Asked: "Push it and open the pull request to `jazzy` now, or hold it for the local CI like camp?", stating that the tests pass on Rolling here and that Jazzy has never compiled it. Owner's answer: "Push and open the PR (Recommended)".
+
+Asked which level a stall with nothing lost should get; owner's answer: "INFO when nothing was lost". Made by the host before the push in one commit after the review (`warrants_warning()` no longer counts stalls; three tests and the README follow; the round-3 README suggestion about a single lost cloud on a jittery source is in the same commit). Locally on Rolling afterwards: test_ingest_stats 39 passed, test_node_lifecycle 68 passed, ament_cpplint and ament_uncrustify clean on the touched files. This commit has had no review round.
+
+Asked whether to add two items to follow-up issue #189 (report sources and publisher cursors never pruned; `ingest_report_interval` accepts 1 ms); owner's answer: "Add to #189".
