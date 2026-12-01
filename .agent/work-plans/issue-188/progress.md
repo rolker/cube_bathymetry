@@ -925,3 +925,13 @@ Owner-chosen small pass (tests and README only, no production code); no review r
 - `--gtest_filter='PublishThread.*:PublishInFlight.*:PublishJobMerge.*' --gtest_repeat=20` with 20 busy loops on 20 CPUs (load average 19.9 at the end): 20 of 20 iterations `[  PASSED  ] 10 tests.`, exit 0
 - `ament_uncrustify`, `ament_cpplint` on both changed test files: no problems
 - Jazzy not compiled here; CI's Jazzy job is the first Jazzy compile (C++17, no newer gtest/rclcpp API used)
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 15:15 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: publish
+
+Part 3. The small fix pass the owner chose at the previous checkpoint ("Small fix pass, then push") is done (tests and README text only; last fix commit `04e9fea`). Per that answer the branch is pushed and the pull request opened with CI as the check and no further review round.
