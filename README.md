@@ -173,10 +173,13 @@ back with the first cloud.
   rmw that gives no receipt time every gap over 0.5 s counts.
 - per source (`frame_id`): count, sequence and stamp gaps, the median period, the longest
   interval, the clouds dropped by reason (when any), and the age (`now - header.stamp`, node
-  clock).
+  clock). The age compares this host's clock with the sonar host's: a steady age that does not
+  follow the queue wait is the offset between the two clocks (time sync), not backlog. Queue
+  wait and the callback gaps are both on this host's system clock, so no offset enters them.
 - after `||`, the publish side: each phase that ran on the executor (`publish`, `ca_grid`,
   `tiles`, `evict`, and the `save`, `catalog`, `refresh_drain` and `disk_serve` timers) with
-  its count, mean and maximum.
+  its count, mean and maximum. `callback busy` includes `publish` and `evict`, which run at the
+  end of the soundings callback.
 
 ## Starting a fresh sheet without restarting
 
