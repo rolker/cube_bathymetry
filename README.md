@@ -94,7 +94,10 @@ so an empty area costs nothing and a surveyed one costs its cells (`elevation` a
 
 The coherence WARN on `max_resident_tiles` applies to the window around either
 centre: the budget must cover the tiles of radius plus one span, or a window tile
-can be evicted (only with a `draft_dir`; without one tiles stay resident).
+can be evicted (only with a `draft_dir`; without one tiles stay resident). Covering the
+window is not enough on its own for a fixed window: eviction ranks tiles by activity across
+the whole sheet, so boats surveying outside the window can still push the window's own
+quieter tiles out of RAM.
 
 **Do not set `window_frame` on a node whose `grid` feeds collision avoidance for one
 hull.** The window then stays on that frame while the hull leaves it, and nothing warns:
