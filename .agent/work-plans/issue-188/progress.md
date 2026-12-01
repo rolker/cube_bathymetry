@@ -1013,3 +1013,13 @@ The merge plan is right as written (one conflict, resolution correct, test-only 
 - [ ] Correct the part 5 old rule and `area_meeting_standard` effect (finding 2) in the plan and the pull request description.
 - [ ] Name unh_marine_autonomy #406 and `docs/interfaces.md:284,304` in the follow-up issue and the pull request (finding 3).
 - [ ] Findings 4 and 5: #189 or fold in.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 18:33 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: plan
+**Decision**: proceed
+
+Parts 4 and 5. The plan review's verdict was ready, with five corrections to the plan's text (the reset-gate risk reframed: no code change, a README sentence and a test aimed at pings that change no tile; the old drying rule stated exactly; unh_marine_autonomy #406 and `docs/interfaces.md` named; the 60 s WARN wording; stale verification text). Asked how to deliver; owner's answer: "Two pull requests, part 4 first (Recommended)". Asked which drying rule; owner's answer: "Take the field rule (Recommended)": part 5 imports `fef36ef` and `ff47b98` as they are, and an unh_marine_autonomy issue is drafted for his approval to update the message comments and the interface document that state the old rule.
