@@ -712,3 +712,15 @@ B (default `false`) is defensible for vessel code: the thread did not fix the lo
 The cost is that CI then exercises the worker only in tests that set it explicitly: the bit-identical test, the default/read-only test once updated, and the tests of findings 3 and 4. Every other `test_node_lifecycle` and `test_grid_window` case would run inline only, while the demo, and any boat that copies its parameters, runs the thread. With A, every existing lifecycle test would also cover creating and joining the worker.
 
 So under B the explicit-`true` lifecycle tests of finding 3 are what keep the field configuration covered. Whether the boats' own parameter files set it is not visible from any checkout, as the plan says.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 12:37 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: plan
+**Decision**: proceed
+
+Part 3. The plan review's verdict was needs-work (8 findings, all additions or corrections to the plan). Asked: "Proceed to implementation with those corrections?" Owner's answer: "Proceed with the corrections (Recommended)". The eight findings are corrections to the plan and are quoted in the implement handoff: in this pull request, the job-in-flight tests, stopping the worker before `rclcpp::shutdown()`, and no dropped `~/tiles` job at deactivate; to #189, `PhaseTimings::take()` and the intra-process guard.
+
+Asked what the default of `publish_thread` should be, with the planner's and the plan reviewer's recommendation of off. Owner's answer: "On by default, as in the field". So the default stays `true` as the field commit has it; the thread-safety questions and the ThreadSanitizer run must be settled in this pull request.
