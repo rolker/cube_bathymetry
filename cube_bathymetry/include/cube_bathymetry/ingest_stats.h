@@ -206,7 +206,8 @@ private:
   class IngestStats
   {
 public:
-  /// @param gap_factor        a stamp interval above gap_factor x median is a gap.
+  /// @param gap_factor        a stamp interval above gap_factor x the upper quartile
+  ///                          of the recent intervals is a gap.
   /// @param period_window     intervals kept per source for the period.
   /// @param min_intervals     intervals needed before the period is trusted.
   /// @param stall_threshold_s a callback gap above this can count as a stall

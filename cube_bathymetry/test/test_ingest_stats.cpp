@@ -20,9 +20,10 @@
 // THE SOFTWARE.
 
 // Soundings drop/lag accounting (IngestStats): exact gaps from the publisher's
-// sequence numbers, heuristic gaps from header stamps against the median period,
-// message age, queue wait and backlog, and executor stalls. No ROS: every sample
-// is built by hand, so each number in a report is one the test chose.
+// sequence numbers, heuristic gaps from header stamps against the upper quartile
+// of the recent intervals (counted at the mean period), message age, queue wait
+// and backlog, and executor stalls. No ROS: every sample is built by hand, so
+// each number in a report is one the test chose.
 
 #include <gtest/gtest.h>
 
@@ -956,8 +957,9 @@ TEST(IngestStats, IdleWindowIsOnlyTimers)
 }
 
 // Cost of record() on the ping path, not asserted: 4 sources at 10 Hz each, every
-// source's 64-interval median window already full, numbered, with a receipt time.
-// The median is taken on every call (a copy and nth_element over 64 intervals).
+// source's 64-interval period window already full, numbered, with a receipt time.
+// The upper quartile is taken on every call (a copy and nth_element over 64
+// intervals).
 TEST(IngestStats, RecordCostMeasurement)
 {
   cube::IngestStats stats;
@@ -970,7 +972,7 @@ TEST(IngestStats, RecordCostMeasurement)
   auto feed = [&stats, &samples](std::size_t i) {
       cube::IngestSample & s = samples[i % samples.size()];
       const std::size_t n = i / samples.size();
-      // Jittered 10 Hz stamps so the median window holds distinct values.
+      // Jittered 10 Hz stamps so the period window holds distinct values.
       s.stamp_s = 0.1 * static_cast<double>(n) + 0.001 * static_cast<double>(n % 7);
       s.now_s = s.stamp_s + 0.05;
       s.sequence = n + 1;
@@ -979,7 +981,7 @@ TEST(IngestStats, RecordCostMeasurement)
       stats.record(s);
     };
   std::size_t i = 0;
-  for (; i < 4 * 80; ++i) {   // warm up: fill every median window
+  for (; i < 4 * 80; ++i) {   // warm up: fill every period window
     feed(i);
   }
   const auto t0 = std::chrono::steady_clock::now();
