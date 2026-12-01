@@ -454,3 +454,13 @@ The trial merge reproduces exactly as planned and all four resolutions, includin
 - [ ] Implement the stall/heuristic WARN fix with tests and list it in the Decision summary (finding 3).
 - [ ] Resolve the idle-line claim in README and the code comment (finding 4).
 - [ ] Add the `record()` cost measurement to `test_ingest_stats` (finding 6).
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 08:28 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: plan
+**Decision**: proceed
+
+Asked: "Proceed to implementation with these as directions: clouds dropped by the guard or unreadable are shown in the report and make it a warning (F2, F5); a stall counts only when messages were actually waiting, and the time-stamp heuristic alone does not warn where sequence numbers exist (F3); an idle node prints no line (F4); the cost is measured (F6)?" Owner's answer: "Proceed as described (Recommended)". The six findings of the plan review are quoted in the implement handoff as directions; each behaviour choice is restated for him at the publish checkpoint.
