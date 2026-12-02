@@ -1274,3 +1274,29 @@ Part 5, the drying rule. Part 4 is merged (#193).
 
 ### Not done
 - Push, `pre-commit run --all-files`: not this phase. The unh_marine_autonomy issue for the message comments and `docs/interfaces.md`: not opened (as directed).
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-01 23:41 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+
+**Branch**: feature/issue-188 at `c9e4e83`
+**Base**: origin/jazzy
+**Depth**: Standard (reason: 7 files, about 390 lines, a scoring rule change in the core; part 5 of 5)
+**Must-fix**: 0 | **Suggestions**: 4
+**Round**: 1 | **Ship**: recommended — no must-fix findings; remaining suggestions can be applied or tracked
+
+Specialists: static reading of the full changed files; Claude adversarial (fresh subagent); cross-model gemini and codex (both complete, no must-fix). Governance and plan drift: no concern (part 4 is on `origin/jazzy`; the top-level README does not state the rule, checked).
+
+Checked from the code (`coverage_assessor.cpp:80-127`): one coverage test, a finite float elevation (`:82`), used for per-source covered, union covered and `area_unique`; NaN and +-inf do not cover, and the accumulator never stores a non-finite elevation (`source_accumulator.cpp:177-189`); `h_surface` is finite (`:36`), so `depth` is finite. One judged depth, `max(depth, 0)` (`:101`), used for the per-source test, the tie-break and the winner's depth; the union verdict (`:122`) uses it. The equal-uncertainty tie gives the dried source (judged 0), the smaller allowance: fail closed, order-independent. Invariants hold by construction; `expectInvariants` checks all three stated ones plus verdict counts, and the new tests fail on the old rule. Above-surface count: raw depth, strict `< -1 m`, metres, positive down: correct. Surface: unavailable, non-finite, stale, too far or misconfigured skips the whole pass (`coverage_assessment_node.hpp:1590-1621`), keeping the last assessment published; `area_covered` no longer depends on the surface but is withheld with the rest (stricter than needed, safe). No other place in the repository states or relies on the old rule (grep for "depth >= 0", "above the water surface", "dries", "not covered"; launch, config, `bag_to_geotiff` clean).
+
+Ran (Rolling, scratch build/install, scratch `setup.bash` sourced, `ldd` confirmed the scratch `libcoverage_assessment_core.so`): `colcon build --packages-select coverage_assessment --parallel-workers 4`: 1 package finished; `test_coverage_assessor`: 36 passed, and 20 shuffled repeats all passed; `ROS_DOMAIN_ID=87 test_coverage_assessment_node`: 67 passed. Not run: Jazzy build (CI is the check; nothing beyond C++17 and `<algorithm>`'s `std::max` on two doubles). Scratch removed.
+
+Notes for the owner (not findings): (1) the old `depth >= 0` test also kept out a finite elevation far above the surface (a source with a sign or datum fault, or a positive finite sentinel); such a cell now counts as covered and shows only in the above-surface WARN and count. No producer in this repository emits a finite sentinel (`grid_projection.cpp` writes only snapshot cells; others are NaN). (2) Since coverage no longer needs the surface, the node could publish `area_covered` while the surface is unavailable or stale; today it withholds the whole pass.
+
+### Findings
+- [ ] (suggestion) README "can fall, in one case: ... the dried source has the smaller uncertainty" also happens at equal uncertainty (the tie goes to the dried source; `DriedAndSubmergedWithEqualUncertaintyTheDriedOneSuppliesTheVerdict` shows it): say "the smaller or an equal uncertainty"; same in the test comment — `coverage_assessment/README.md:401-403`, `coverage_assessment/test/test_coverage_assessor.cpp:631-633`
+- [ ] (suggestion) The meets formula still reads with the raw depth: "`<= standard.allowed(depth)`" and "`u <= sqrt(a^2 + (b*depth)^2)`"; write the judged depth `max(depth, 0)` — `coverage_assessment/include/coverage_assessment/coverage_assessor.h:101-102`, `coverage_assessment/README.md:357-358`
+- [ ] (suggestion) Operator notes overstate: a wrong surface "shows only in" `area_meeting_standard` and the WARN, but a sub-metre error can change neither (a dried cell that still passes at `a`): say "can show only in"; and "a missing or stale surface still stops the pass" lists lookup failure, non-finite, stale, but the pass also stops when the tide boat is too far or the surface is misconfigured — `coverage_assessment/README.md:409-417`
+- [ ] (suggestion) Optional: a node-level test with an above-surface cell just over `a`, checking the published assessment (covered, below standard) and `coverage_grid.meets_standard` 0 at that cell, not NaN; the core tests cover the rule, the raster uses only the verdicts — `coverage_assessment/test/test_coverage_assessment_node.cpp`
