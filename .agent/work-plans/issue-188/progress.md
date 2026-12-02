@@ -1300,3 +1300,13 @@ Notes for the owner (not findings): (1) the old `depth >= 0` test also kept out 
 - [ ] (suggestion) The meets formula still reads with the raw depth: "`<= standard.allowed(depth)`" and "`u <= sqrt(a^2 + (b*depth)^2)`"; write the judged depth `max(depth, 0)` — `coverage_assessment/include/coverage_assessment/coverage_assessor.h:101-102`, `coverage_assessment/README.md:357-358`
 - [ ] (suggestion) Operator notes overstate: a wrong surface "shows only in" `area_meeting_standard` and the WARN, but a sub-metre error can change neither (a dried cell that still passes at `a`): say "can show only in"; and "a missing or stale surface still stops the pass" lists lookup failure, non-finite, stale, but the pass also stops when the tide boat is too far or the surface is misconfigured — `coverage_assessment/README.md:409-417`
 - [ ] (suggestion) Optional: a node-level test with an above-surface cell just over `a`, checking the published assessment (covered, below standard) and `coverage_grid.meets_standard` 0 at that cell, not NaN; the core tests cover the rule, the raster uses only the verdicts — `coverage_assessment/test/test_coverage_assessment_node.cpp`
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 08:47 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: publish
+
+Part 5. Round 1 of part 5's pre-push review approved the branch (0 must-fix, 4 suggestions). The host applied the three wording suggestions in one text-only commit after the review (`dd00cce`; cpplint and uncrustify clean on the two C++ files; no rebuild, comments only); the fourth (an optional node-level test) is not done. Asked whether to push and open the pull request; owner's answer: "Push and open the PR (Recommended)", saying `Closes #188`. Asked whether to open the unh_marine_autonomy issue for the stale interface comments; owner's answer: "Open it" (rolker/unh_marine_autonomy#443). Asked whether to post part 5's four items to #189; owner's answer: "Post to #189" (items 23 to 26).
