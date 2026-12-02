@@ -1320,3 +1320,13 @@ Part 5. Round 1 of part 5's pre-push review approved the branch (0 must-fix, 4 s
 **Decision**: merge
 
 Part 5, pull request #194. CI's Jazzy job passed on the pushed head `2fcdbad` (56 and 15 test programs; test_coverage_assessor and test_coverage_assessment_node passed): the first Jazzy compile of this part. No PR-mode review round was run; the host's text-only wording commit `dd00cce` had no review, and the owner was told so. Asked: "Merge it?" Owner's answer: "Merge now (Recommended)". This is the last part: the field branch's tip `ff47b98` is contained in `jazzy` after the merge.
+
+## Merge (report-only)
+**Status**: complete
+**When**: 2026-12-02 09:03 -05:00
+**By**: merge_pr.sh (Claude Code Agent)
+
+**PR**: #194 at `2fcdbad`
+**Mode**: enforce
+**Scope**: package
+**Conditions**: latest Integrated Review entry is at `4a7e336`, not the PR head `2fcdbad` (stale review: touches `AGENTS.md`, which is not a merge-time document file)
