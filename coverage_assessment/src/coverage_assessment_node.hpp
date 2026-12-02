@@ -287,11 +287,12 @@ private:
     /// before the reset can follow that grid, and from there every grid is judged as
     /// before the reset. That assumes one writer per grid topic: reliable delivery is
     /// ordered per writer, so a restarted CUBE whose old writer still had grids in
-    /// flight could deliver a fresh grid before an old one (see the README). Also cleared, while the node clock reads earlier than the gate
-    /// (it was set back, a simulation restarted: no stamp on the new timeline can be
-    /// compared with it), by a grid stamped no later than that clock (one stamped
-    /// after it is from the old timeline and stays ignored), and by a configure,
-    /// which builds a new SourceState. See onGrid and resetSession.
+    /// flight could deliver a fresh grid before an old one (see the README). Also
+    /// cleared, while the node clock reads earlier than the gate (it was set back, a
+    /// simulation restarted: no stamp on the new timeline can be compared with it),
+    /// by a grid stamped no later than that clock (one stamped after it is from the
+    /// old timeline and stays ignored), and by a configure, which builds a new
+    /// SourceState. See onGrid and resetSession.
     int64_t reset_gate_ns = 0;
     /// Grids ignored by the current gate, for the line logged when it clears.
     uint64_t ignored_by_gate = 0;
