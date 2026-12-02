@@ -871,14 +871,18 @@ private:
   /// the gate; a fresh grid stamped exactly at it is ignored, which costs one cycle.
   ///
   /// A zero stamp says nothing about when the grid was built, so the gate cannot
-  /// judge it and lets it through, as before (and does not clear on it).
+  /// judge it and lets it through, as before (and does not clear on it). Nor does it
+  /// judge a negative stamp (a malformed message): the stamp is computed here as
+  /// onArea does, not through rclcpp::Time, which throws on it, so such a grid goes
+  /// on to the conversion, which rejects it per source as before the gate existed.
   bool ignoredByResetGate(SourceState & source, const grid_map_msgs::msg::GridMap & msg)
   {
-    const int64_t stamp_ns = rclcpp::Time(msg.header.stamp).nanoseconds();
-    if (stamp_ns != 0) {
+    const int64_t stamp_ns =
+      static_cast<int64_t>(msg.header.stamp.sec) * 1000000000LL + msg.header.stamp.nanosec;
+    if (stamp_ns > 0) {
       source.last_stamp_ns = stamp_ns;
     }
-    if (source.reset_gate_ns == 0 || stamp_ns == 0) {
+    if (source.reset_gate_ns == 0 || stamp_ns <= 0) {
       return false;
     }
     const int64_t now_ns = get_clock()->now().nanoseconds();

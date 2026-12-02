@@ -2746,6 +2746,46 @@ TEST_F(NodeTest, AZeroStampDoesNotClearTheGate)
   EXPECT_DOUBLE_EQ(h.latest_.at("area1").area_covered, 40.0);
 }
 
+// A negative stamp is malformed: the gate does not judge it (nor clear on it), and
+// the conversion rejects the grid per source, as before the gate existed. It is not
+// an exception caught at the top of the callback.
+TEST_F(NodeTest, ANegativeStampIsRejectedByTheConversionNotTheGate)
+{
+  Harness::Options opt;
+  opt.sources = {"A"};
+  Harness h(opt);
+  h.publishCommonTf();
+  h.publishSourceFrame("a/map", 0.0, 0.0, 0.0);
+  ASSERT_EQ(h.node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(h.node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  const auto grid = makeGrid("a/map", {0, 0, 10, 4}, 1.0, flat(12.0f, 0.25f));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->heldCellCount() > 0;}, 20.0,
+      [&]() {h.publishGrid("A", stamped(grid, h.io_->now()));}));
+
+  const rclcpp::Time before_reset = h.io_->now() - rclcpp::Duration::from_seconds(1.0);
+  const auto [ok, message] = h.callReset();
+  ASSERT_TRUE(ok) << message;
+  auto negative = grid;
+  negative.header.stamp.sec = -1;
+  negative.header.stamp.nanosec = 0;
+  const uint64_t rejected = h.node_->stats().grids_rejected;
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_rejected >= rejected + 2u;}, 10.0,
+      [&]() {h.publishGrid("A", negative);}))
+    << "a grid with a negative stamp was not rejected by the conversion";
+  EXPECT_EQ(h.node_->stats().callback_exceptions, 0u)
+    << "a negative stamp reached the callback's exception guard";
+  EXPECT_GE(countLog("could not be converted"), 1u);
+  EXPECT_EQ(h.node_->stats().grids_before_reset, 0u) << "the gate judged a negative stamp";
+  // The gate is still armed: a grid from before the reset is ignored.
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_before_reset >= 1u;}, 10.0,
+      [&]() {h.publishGrid("A", stamped(grid, before_reset));}))
+    << "the negative stamp cleared the gate";
+  EXPECT_EQ(h.node_->heldCellCount(), 0u);
+}
+
 // Past max_held_cells the node withholds, fail closed, "until reset". The reset
 // service is such a reset: the latch clears and assessments resume.
 TEST_F(NodeTest, ResetClearsTheHeldLimitAndAssessmentsResume)

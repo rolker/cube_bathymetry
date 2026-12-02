@@ -151,7 +151,8 @@ stamped more than 60 s before the reset: a source on another clock, whose grids 
 ignored until one is stamped after the reset, or a source on the right clock whose sheet
 last changed more than 60 s before the reset, for example a CUBE that was not reset), and the source logs `first
 grid from after the reset; N grid(s) from before the reset ignored` when its gate clears. A
-grid with a zero stamp is never ignored (it says nothing about when it was built). The gate
+grid with a zero stamp is never ignored (it says nothing about when it was built), nor is
+one with a negative stamp judged (malformed: the conversion rejects it, as before the gate). The gate
 also clears, with a WARN, when the node clock reads earlier than the reset (it was set back:
 a simulation restarted), since no stamp on the new timeline can be compared with the old
 one: it clears on the first grid stamped no later than that clock, while a grid stamped
@@ -430,8 +431,8 @@ inactive and across a reconfigure, a grid stamped exactly at the reset (sim cloc
 across it) ignored, a sim clock set back after the reset (a grid of the old timeline
 still ignored, one of the new timeline clearing the gate), a scorer-only
 reset ignoring an unchanged sheet until a fresh grid restarts the score, one source's fresh
-grid leaving another's gate armed, a future stamp clearing the gate at once, and a zero
-stamp leaving it armed), the map frame moving after the capture, the retry of a silent
+grid leaving another's gate armed, a future stamp clearing the gate at once, a zero
+stamp leaving it armed, and a negative stamp rejected by the conversion, not the gate), the map frame moving after the capture, the retry of a silent
 unplaced source, the startup wait for `earth`, area arrival ordering and queue overflow, unset standards, `max_areas`, injected callback
 exceptions, incompatible QoS, the configure refusals and the read-only parameters. The
 launch file has its own `launch_testing` test (`test_launch_lifecycle.py`, own
