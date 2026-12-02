@@ -2450,13 +2450,30 @@ TEST_F(NodeTest, TheGateClearsWhenTheSimClockIsSetBack)
   // The simulation restarts: the clock reads 10 s, the grids are stamped on it.
   ASSERT_TRUE(h.spinUntil(
       [&]() {return h.node_->now().seconds() < 100.0;}, 10.0, [&]() {set_clock(10.0);}));
+  // The gate itself first: it clears with its WARN, and the grid is not counted as
+  // one from before the reset.
+  const uint64_t ignored = h.node_->stats().grids_before_reset;
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return countLog("reads earlier than the reset") >= 1u;}, 10.0,
+      [&]() {h.publishGrid("A", stamped(grid, sim(10.0)));}))
+    << "the gate kept ignoring the source after the clock was set back";
+  h.spinFor(0.3);
+  EXPECT_EQ(h.node_->stats().grids_before_reset, ignored)
+    << "a grid of the new timeline was counted as one from before the reset";
+
+  // Then placement. On Rolling, tf2 empties the static transform cache on a jump
+  // back (Jazzy keeps it), so this node has lost the static transforms it got once
+  // from /tf_static (a Rolling defect of the node, for #189). They are sent again
+  // here so that the grids, now used, are placed on either distribution.
+  h.publishCommonTf();
+  h.publishSourceFrame("a/map", 0.0, 0.0, 0.0);
   ASSERT_TRUE(h.spinUntil(
       [&]() {return h.node_->heldCellCount() > 0;}, 20.0,
       [&]() {
         set_clock(10.0);
         h.publishGrid("A", stamped(grid, sim(10.0)));
-      })) << "the gate kept ignoring the source after the clock was set back";
-  EXPECT_GE(countLog("reads earlier than the reset"), 1u);
+      })) << "a grid used after the gate cleared was not placed";
+  EXPECT_EQ(h.node_->stats().grids_before_reset, ignored);
 }
 
 // A simulation restarted right after the reset: a grid of the old timeline is still
