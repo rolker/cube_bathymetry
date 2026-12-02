@@ -2845,6 +2845,53 @@ TEST_F(NodeTest, ResetClearsTheHeldLimitAndAssessmentsResume)
       }, 20.0, [&]() {h.publishGrid("A", near);}));
 }
 
+// The gate and the latch together: the grids that filled max_held_cells, still
+// queued from before the reset, are ignored, so they cannot fill the emptied union
+// and latch the limit again; the first fresh grid is folded in and assessed.
+TEST_F(NodeTest, GridsFromBeforeTheResetDoNotLatchTheHeldLimitAgain)
+{
+  Harness::Options opt;
+  opt.sources = {"A"};
+  opt.max_held_cells = 8192;  // two 64 x 64 blocks
+  Harness h(opt);
+  h.publishCommonTf();
+  h.publishSourceFrame("a/map", 0.0, 0.0, 0.0);
+  ASSERT_EQ(h.node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(h.node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  h.publishArea(makeArea("a1", {0, 0, 10, 10}, 0.5, 0.0, 1));
+  const auto near = makeGrid("a/map", {0, 0, 10, 10}, 1.0, flat(12.0f, 0.25f));
+  const auto second = makeGrid("a/map", {200, 0, 210, 10}, 1.0, flat(12.0f, 0.25f));
+  const auto third = makeGrid("a/map", {400, 0, 410, 10}, 1.0, flat(12.0f, 0.25f));
+  const rclcpp::Time old_stamp = h.io_->now();
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().withheld_held_limit > 0;}, 20.0, [&]() {
+        h.publishGrid("A", stamped(near, old_stamp));
+        h.publishGrid("A", stamped(second, old_stamp));
+        h.publishGrid("A", stamped(third, old_stamp));
+      }));
+
+  const auto [ok, message] = h.callReset();
+  ASSERT_TRUE(ok) << message;
+  // The old session's grids keep arriving after the reset; none is folded in.
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_before_reset >= 6u;}, 10.0, [&]() {
+        h.publishGrid("A", stamped(second, old_stamp));
+        h.publishGrid("A", stamped(third, old_stamp));
+      }));
+  h.spinFor(0.5);
+  EXPECT_EQ(h.node_->heldCellCount(), 0u) << "a grid from before the reset was folded in";
+  const uint64_t withheld = h.node_->stats().withheld_held_limit;
+  const uint64_t published = h.node_->stats().assessments_published;
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {
+        return h.node_->stats().assessments_published > published &&
+               h.latest_.count("a1") && h.latest_.at("a1").area_covered == 100.0;
+      }, 20.0, [&]() {h.publishGrid("A", stamped(near, h.io_->now()));}))
+    << "assessments did not resume after the reset";
+  EXPECT_EQ(h.node_->stats().withheld_held_limit, withheld)
+    << "the held limit latched again after the reset";
+}
+
 // The service keeps the captured georeference, so a node that withholds because
 // the map frame moved is NOT recovered by it: it refuses, says why and points at
 // the lifecycle walk, and leaves the union alone.
