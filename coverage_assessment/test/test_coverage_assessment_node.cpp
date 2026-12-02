@@ -2299,7 +2299,7 @@ TEST_F(NodeTest, GridsQueuedFromBeforeTheResetAreIgnoredAndTheNextFreshOneIsUsed
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
   const auto [ok, message] = CoverageAssessmentTestAccess::callResetHandler(*h.node_);
   ASSERT_TRUE(ok) << message;
-  EXPECT_NE(message.find("a grid stamped before the reset is ignored"), std::string::npos)
+  EXPECT_NE(message.find("a grid stamped at or before the reset is ignored"), std::string::npos)
     << message;
   ASSERT_EQ(h.node_->heldCellCount(), 0u);
 
@@ -2459,6 +2459,62 @@ TEST_F(NodeTest, TheGateClearsWhenTheSimClockIsSetBack)
   EXPECT_GE(countLog("reads earlier than the reset"), 1u);
 }
 
+// Under use_sim_time with /clock paused (or coarse) across the reset, the CUBE's last
+// old grid can carry the very tick the scorer resets on. An old session's grid is
+// stamped no later than the reset, so a grid stamped exactly at it is an old one: it
+// is ignored and does not clear the gate. A grid stamped after it does. The clock is
+// held at T throughout and never set back.
+TEST_F(NodeTest, AGridStampedExactlyAtTheResetIsIgnored)
+{
+  Harness::Options opt;
+  opt.sources = {"A"};
+  opt.use_sim_time = true;
+  Harness h(opt);
+  auto clock_pub = h.io_->create_publisher<rosgraph_msgs::msg::Clock>("/clock", 10);
+  auto sim = [](double seconds) {
+      return rclcpp::Time(static_cast<int64_t>(seconds * 1.0e9), RCL_ROS_TIME);
+    };
+  rosgraph_msgs::msg::Clock tick;
+  tick.clock = sim(1000.0);
+  h.publishCommonTf();
+  h.publishSourceFrame("a/map", 0.0, 0.0, 0.0);
+  ASSERT_EQ(h.node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(h.node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->now().nanoseconds() == sim(1000.0).nanoseconds();}, 10.0,
+      [&]() {clock_pub->publish(tick);}));
+  const auto grid = makeGrid("a/map", {0, 0, 10, 4}, 1.0, flat(12.0f, 0.25f));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->heldCellCount() > 0;}, 20.0,
+      [&]() {h.publishGrid("A", stamped(grid, sim(999.0)));}));
+
+  const auto [ok, message] = h.callReset();
+  ASSERT_TRUE(ok) << message;
+  ASSERT_EQ(h.node_->now().nanoseconds(), sim(1000.0).nanoseconds())
+    << "test setup: the clock must still read T at the reset";
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_before_reset >= 3u;}, 10.0,
+      [&]() {h.publishGrid("A", stamped(grid, sim(1000.0)));}))
+    << "a grid stamped exactly at the reset was not judged an old one";
+  h.spinFor(0.5);
+  EXPECT_EQ(h.node_->heldCellCount(), 0u)
+    << "a grid stamped exactly at the reset was folded in";
+
+  // Stamped after T (the clock still reads T: no set back), it is fresh.
+  const uint64_t ignored = h.node_->stats().grids_before_reset;
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->heldCellCount() > 0;}, 20.0,
+      [&]() {h.publishGrid("A", stamped(grid, sim(1000.5)));}));
+  EXPECT_EQ(h.node_->stats().grids_before_reset, ignored)
+    << "a grid stamped after the reset was counted as one from before it";
+  // The gate has cleared: a grid stamped at T is used from here on.
+  const uint64_t placed = h.node_->stats().grids_placed;
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_placed > placed;}, 20.0,
+      [&]() {h.publishGrid("A", stamped(grid, sim(1000.0)));}));
+  EXPECT_EQ(h.node_->stats().grids_before_reset, ignored);
+}
+
 // A scorer-only reset (the CUBE is not reset). The CUBE stamps its grid with the
 // latest soundings message that changed its sheet, so a ping that changes no tile
 // sends a grid with the old stamp: here the sheet last changed 90 s before the
@@ -2557,7 +2613,7 @@ TEST_F(NodeTest, OneSourceClearingItsGateDoesNotClearAnothers)
 }
 
 // A grid stamped in the future (a source whose clock is ahead of this node's) is
-// at or after the gate, so it clears the gate at once, and a grid stamped before
+// after the gate, so it clears the gate at once, and a grid stamped before
 // the reset that follows it is folded in: the gate cannot protect against a source
 // ahead of this clock. The reset WARNs when a source's latest grid is already ahead.
 TEST_F(NodeTest, AFutureStampClearsTheGateAtOnce)

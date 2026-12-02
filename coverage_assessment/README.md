@@ -131,9 +131,11 @@ load several wait), and the executor delivers them after the service has answere
 brought the previous run's coverage straight back: in the demo run of 2026-10-23 08:37 the
 node held 0 cells just after the reset and 367507 ten seconds later (373602 before it),
 while the CUBE's grids after its reset held 2 fresh tiles. So the reset records the time
-on the node clock, and each source ignores a grid whose `header.stamp` is older than that
-until the first grid of that source stamped at or after it, which clears the gate: one
-publisher's grids arrive in the order they were written, so nothing built before the reset
+on the node clock, and each source ignores a grid whose `header.stamp` is not later than
+that until the first grid of that source stamped after it, which clears the gate (a grid
+stamped exactly at the reset counts as an old one: under `use_sim_time` a paused or coarse
+`/clock` can give the CUBE's last old grid the very tick of the reset): one publisher's
+grids arrive in the order they were written, so nothing built before the reset
 can follow it, and from there stamps are not looked at again (as before any reset). The
 CUBE stamps its grid with the header stamp of the latest soundings message that changed its
 sheet; that message arrived before the CUBE's reset, so a grid of the old session is older
@@ -419,7 +421,8 @@ a stale tide and a stale tide boat, a tide boat beyond the bound, a tide frame u
 the held-limit latch, the cumulative counters, the refusals for a moved map frame, before
 the first georeference and when unconfigured; grids queued from before the reset ignored
 and the first fresh one used, zero and unreset stamps never judged, the gate while
-inactive and across a reconfigure, a sim clock set back after the reset, a scorer-only
+inactive and across a reconfigure, a grid stamped exactly at the reset (sim clock held
+across it) ignored, a sim clock set back after the reset, a scorer-only
 reset ignoring an unchanged sheet until a fresh grid restarts the score, one source's fresh
 grid leaving another's gate armed, a future stamp clearing the gate at once, and a zero
 stamp leaving it armed), the map frame moving after the capture, the retry of a silent

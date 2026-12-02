@@ -275,17 +275,20 @@ private:
     bool resolution_warned = false;
     bool uncertainty_warned = false;
     /// The reset gate (node clock, ns; 0: none). A `~/reset` sets it to the time of
-    /// the reset, and until it is cleared a grid stamped before it is ignored: the
-    /// grids the source published before its own reset that were still queued when
-    /// this node's reset ran (reliable, depth 10, 5 MB each under load), which the
-    /// executor delivers after the service and which would otherwise fold the
+    /// the reset, and until it is cleared a grid stamped at or before it is ignored:
+    /// the grids the source published before its own reset that were still queued
+    /// when this node's reset ran (reliable, depth 10, 5 MB each under load), which
+    /// the executor delivers after the service and which would otherwise fold the
     /// previous run's coverage straight back in. Cleared by the first grid of this
-    /// source stamped at or after it: one publisher's samples arrive in the order
-    /// they were written, so nothing built before the reset can follow that grid,
-    /// and from there every grid is judged as before the reset. Also cleared when
-    /// the node clock reads earlier than the gate (it was set back, a simulation
-    /// restarted: no stamp on the new timeline can be compared with it), and by a
-    /// configure, which builds a new SourceState. See onGrid and resetSession.
+    /// source stamped after it (one stamped exactly at it is an old one: an old
+    /// session's grid is stamped no later than the reset, and under use_sim_time a
+    /// paused or coarse /clock can give it the very tick of the reset). One
+    /// publisher's samples arrive in the order they were written, so nothing built
+    /// before the reset can follow that grid, and from there every grid is judged as
+    /// before the reset. Also cleared when the node clock reads earlier than the gate
+    /// (it was set back, a simulation restarted: no stamp on the new timeline can be
+    /// compared with it), and by a configure, which builds a new SourceState. See
+    /// onGrid and resetSession.
     int64_t reset_gate_ns = 0;
     /// Grids ignored by the current gate, for the line logged when it clears.
     uint64_t ignored_by_gate = 0;
@@ -861,6 +864,11 @@ private:
   /// nothing, because the CUBE sends every resident tile of its window again on every
   /// cycle (prepareCaGrid), so the next grid brings the same cells with a newer stamp.
   ///
+  /// "No later than": a grid stamped exactly at the reset is an old one too (under
+  /// use_sim_time a paused or coarse /clock can give the CUBE's last old grid the
+  /// very tick the scorer resets on), so only a grid stamped after the reset clears
+  /// the gate; a fresh grid stamped exactly at it is ignored, which costs one cycle.
+  ///
   /// A zero stamp says nothing about when the grid was built, so the gate cannot
   /// judge it and lets it through, as before (and does not clear on it).
   bool ignoredByResetGate(SourceState & source, const grid_map_msgs::msg::GridMap & msg)
@@ -885,7 +893,7 @@ private:
       clearResetGate(source);
       return false;
     }
-    if (stamp_ns >= source.reset_gate_ns) {
+    if (stamp_ns > source.reset_gate_ns) {
       RCLCPP_INFO(get_logger(),
         "Source '%s' (%s): first grid from after the reset; %lu grid(s) from before the reset "
         "ignored.", source.name.c_str(), source.topic.c_str(),
@@ -1119,7 +1127,7 @@ private:
       std::to_string(sources_.size()) + " source(s); " + std::to_string(areas_.size()) +
       " area(s), the georeference and the counters kept; " +
       (reset_ns > 0 ?
-      "a grid stamped before the reset is ignored until each source sends a newer one; " :
+      "a grid stamped at or before the reset is ignored until each source sends a newer one; " :
       "") + "node is " + (active ? "active" : "inactive: nothing is assessed until activated");
     return true;
   }
