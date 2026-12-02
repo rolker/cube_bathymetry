@@ -940,8 +940,9 @@ private:
       if (before_s > kResetGateWarnSeconds) {
         RCLCPP_WARN(get_logger(),
           "Source '%s' (%s): ignoring a grid stamped %.3f s before the last reset (%lu so far). "
-          "If this goes on, the source's stamps are not on this node's clock (use_sim_time?), and "
-          "no grid of it is used until one is stamped after the reset.", source.name.c_str(),
+          "Either its sheet has not changed since then (a source that was not reset, pings "
+          "that change no tile), or its stamps are not on this node's clock (use_sim_time?). "
+          "No grid of it is used until one is stamped after the reset.", source.name.c_str(),
           source.topic.c_str(), before_s,
           static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
       } else {

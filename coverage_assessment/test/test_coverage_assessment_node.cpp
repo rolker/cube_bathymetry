@@ -2624,6 +2624,8 @@ TEST_F(NodeTest, AScorerOnlyResetIgnoresGridsWhoseSheetHasNotChangedSince)
       [&]() {return h.latest_.at("area1").area_covered == 0.0;}, 10.0));
   EXPECT_GE(countLog("ignoring a grid stamped"), 1u)
     << "no WARN for a grid stamped more than 60 s before the reset";
+  EXPECT_GE(countLog("its sheet has not changed since then"), 1u)
+    << "the WARN does not name an unchanged sheet as a cause";
   const uint64_t ignored = h.node_->stats().grids_before_reset;
 
   // A ping changes a tile: the grid carries its stamp and the current window only.
