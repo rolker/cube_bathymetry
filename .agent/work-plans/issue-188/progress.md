@@ -1023,3 +1023,49 @@ The merge plan is right as written (one conflict, resolution correct, test-only 
 **Decision**: proceed
 
 Parts 4 and 5. The plan review's verdict was ready, with five corrections to the plan's text (the reset-gate risk reframed: no code change, a README sentence and a test aimed at pings that change no tile; the old drying rule stated exactly; unh_marine_autonomy #406 and `docs/interfaces.md` named; the 60 s WARN wording; stale verification text). Asked how to deliver; owner's answer: "Two pull requests, part 4 first (Recommended)". Asked which drying rule; owner's answer: "Take the field rule (Recommended)": part 5 imports `fef36ef` and `ff47b98` as they are, and an unh_marine_autonomy issue is drafted for his approval to update the message comments and the interface document that state the old rule.
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-01 19:02 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `cd2dbeb`
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `21dd3aa`, Part 4 only, as corrected by the Plan Review (2026-12-01 15:39) and the Checkpoint (2026-12-01 18:33: two pull requests, part 4 first)
+**Commits**: 06622f2 (merge), f3c1e4c, cd2dbeb
+
+Part 4. Part 5 (`fef36ef`, `ff47b98`) follows in its own pull request.
+
+### Actions
+- [x] Merge, hashes kept: fetched `refs/remotes/gitcloud/jazzy` from the scratch bare clone into `refs/tmp/field`, `git merge --no-ff f874ba2`, deleted the ref; no remote added. `31aea50` and `f874ba2` are ancestors of HEAD; `fef36ef` and `ff47b98` are not (`git merge-base --is-ancestor`). One conflict, `coverage_assessment/package.xml`: dropped the field's `<test_depend>lifecycle_msgs` (already a `<depend>`, line 34), kept `<test_depend>rosgraph_msgs` with its comment (line 52). No markers left; the merge changes exactly `README.md`, `coverage_assessment/{CMakeLists.txt,README.md,package.xml,src/coverage_assessment_node.hpp,test/test_coverage_assessment_node.cpp}` (06622f2)
+- [x] Gate code: unchanged, as the plan review settled.
+- [x] Tests (f3c1e4c), four node tests the five field tests do not cover, each asserting what the code does; the README's test list names them:
+  - `AScorerOnlyResetIgnoresGridsWhoseSheetHasNotChangedSince` (`test_coverage_assessment_node.cpp:2469`): the CUBE not reset keeps sending its sheet stamped 90 s before the scorer's reset; each grid is ignored (held 0, `area_covered` 0), the more-than-60-s WARN fires for a source on the right clock, and the first grid stamped after the reset restarts the score from that grid alone (50, not the old 40 plus 50).
+  - `OneSourceClearingItsGateDoesNotClearAnothers` (`:2513`): B's fresh grids clear B's gate (B 40) while A's pre-reset grids stay ignored (A 0) until A sends a fresh one.
+  - `AFutureStampClearsTheGateAtOnce` (`:2563`): the reset WARNs `was stamped after this reset` for a source ahead; a pre-reset grid is ignored, a future-stamped one clears the gate, and a pre-reset grid after it is folded in (100). By design; the gate cannot guard against a source ahead of the node clock.
+  - `AZeroStampDoesNotClearTheGate` (`:2605`): a zero stamp passes an armed gate (40) and leaves it armed (later pre-reset grids counted, coverage stays 40). The field test `WithoutAResetStampsAreNotJudgedAndAZeroStampIsNeverGated` covers only "passes".
+  - Mutation checks (reverted, not committed): clearing every source's gate on one source's fresh grid fails `OneSourceClearing...` (`:2542`); clearing the gate on a zero stamp fails `AZeroStamp...` (`:2629`).
+  - Every wait is `spinUntil` with a 10 s or 20 s limit.
+- [x] README (cd2dbeb), `coverage_assessment/README.md`: new paragraph at line 161: a scorer-only reset restarts the score from the CUBE's current `grid` window (`ca_window_radius_m`, not its whole sheet) on the next ping that changes a tile; until then the source scores 0, and its grids stay ignored while their stamps stay before the reset (pings that change no tile; a source whose clock is behind, such as a bag replayed without `use_sim_time`); nothing in the message tells that wait from "no data". The 60 s WARN's description (line 148-150) now also names a source on the right clock whose sheet last changed more than 60 s before the reset. The WARN's log text (`coverage_assessment_node.hpp:906-908`) is unchanged: it blames the clock only, and a fix spans two string lines; proposed for #189 below.
+
+### Confirmations (merged code)
+- Gates are per source: `reset_gate_ns`, `ignored_by_gate`, `last_gate_log` live in `SourceState` (`coverage_assessment_node.hpp:256`, fields at `:289-302`); `onGrid` takes `*sources_[index]` (`:796`) and `ignoredByResetGate` (`:866`) and `clearResetGate` touch only that source; `resetSession` arms every source with one `reset_ns` (`:1072`, `:1081-1083`). Test `OneSourceClearing...` shows it.
+- Subscription QoS: `rclcpp::QoS(10)` per grid source (`:595-600`): reliable, volatile, depth 10. No latched grid reaches a scorer late; the CUBE's `grid` publisher is depth 10 volatile (`cube_bathymetry_node.hpp:565`, per the plan review).
+- `rosgraph_msgs` is test-only: `<test_depend>` only (`package.xml:52`); `find_package(rosgraph_msgs REQUIRED)` and the link at `CMakeLists.txt:128-130`, inside `if(BUILD_TESTING)` (`:97` to `:165`). It is included only by the test (`test_coverage_assessment_node.cpp:64`). A `-DBUILD_TESTING=OFF` configure was not run (the package is installed here, so it would prove nothing).
+- What an operator sees while a reset waits: the reset's answer says `a grid stamped before the reset is ignored until each source sends a newer one` (`:1121-1122`, only when the clock is non-zero); the emptied assessment is published at once (`:1103-1104`), and the waiting source reports `area_covered` 0, the same as a source that has sent nothing; per source an INFO `ignoring a grid stamped ... s before the last reset` (WARN past 60 s, throttled, `:898-918`) and an INFO `first grid from after the reset` when it clears (`:890`); the 10 s `Holding` line counts `N from before a reset ignored` (cumulative, `:1420-1428`). Nothing on the `coverage_assessment` topic tells "waiting after a reset" from "no data".
+
+### Found in the field code
+- `TheGateClearsWhenTheSimClockIsSetBack` (field test) fails on Rolling, deterministically (3 of 3 runs alone, every full run). The gate clears as intended (WARN `reads earlier than the reset`), but Rolling's `tf2_ros::Buffer`, on the jump back, clears the static cache too (Rolling `tf2/src/static_cache.cpp`: `clearList() {populated_ = false;}`; Jazzy: `clearList() {}`), so `a/map <- earth` is gone (`Static cache is empty`) and the grid stays unplaced. On Jazzy the static cache survives the jump, so the test is expected to pass in CI's Jazzy job. Not fixed (no Rolling patching); proposed for #189 below. Nothing else found that is wrong and certain.
+
+### Proposed for #189
+1. **Rolling: a sim clock set back empties the scorer's static TF.** On Rolling `tf2` clears the static cache on a backward time jump (`StaticCache::clearList` sets `populated_ = false`; Jazzy's is a no-op). After a simulation restart under `use_sim_time`, `coverage_assessment` loses every static transform it got once from `/tf_static` (transient local, not resent) and cannot place a source's grid until the node is reconfigured. The field test `TheGateClearsWhenTheSimClockIsSetBack` fails on Rolling for this reason (the reset gate itself clears). Decide at the `jazzy` to `rolling` merge: re-subscribe or rebuild the TF listener on a backward jump, or have the test resend its static transforms after setting the clock back (the second fixes only the test).
+2. **The 60 s reset-gate WARN blames the clock only.** `coverage_assessment_node.hpp:906-908` says "If this goes on, the source's stamps are not on this node's clock (use_sim_time?)". It also fires for a source on the right clock whose sheet last changed more than 60 s before the reset (a CUBE that was not reset, pings that change no tile; test `AScorerOnlyResetIgnoresGridsWhoseSheetHasNotChangedSince`). Reword to name both causes; the README already does.
+
+### Verification (Rolling, this machine; Jazzy not compiled here, CI's Jazzy job is the Jazzy check; C++17 only, no newer gtest or rclcpp API)
+- `colcon build --symlink-install --packages-select coverage_assessment --parallel-workers 4 --build-base <scratchpad>/b/build --install-base <scratchpad>/b/install --allow-overriding coverage_assessment` (in `sensors_ws`, after `source ../env.sh`): `Summary: 1 package finished [37.7s]` (the Rolling `tf2_ros` deprecation warnings only)
+- `./test_coverage_assessor`: `[  PASSED  ] 30 tests.` before and after (part 4 does not touch it)
+- `ROS_DOMAIN_ID=87 ./test_coverage_assessment_node`: before the merge 53 tests (`grep -c '^TEST'` at `cc245c0`); after the merge, before my additions: 58 tests, `[  PASSED  ] 57 tests.`, `[  FAILED  ] NodeTest.TheGateClearsWhenTheSimClockIsSetBack` (Rolling tf2, above); after my additions: 62 tests, `[  PASSED  ] 61 tests.`, the same one Rolling failure. Run 10 times in a row (full binary, `ROS_DOMAIN_ID=87`): 10 of 10 `[  PASSED  ] 61 tests.`, and each time the only failure is `TheGateClearsWhenTheSimClockIsSetBack` (about 20 s, its timeout). The four new tests passed 10 of 10
+- `ament_uncrustify` and `ament_cpplint` on `coverage_assessment/test/test_coverage_assessment_node.cpp` (the only changed source file): `No code style divergence`, `No problems found`
+- Scratch build and logs removed afterwards.
+
+### Not done
+- `pre-commit run --all-files` and the push: not this phase. `-DBUILD_TESTING=OFF` configure not run (see above).
