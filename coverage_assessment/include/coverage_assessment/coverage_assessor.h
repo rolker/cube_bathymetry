@@ -99,7 +99,8 @@ namespace coverage_assessment
 ///    COMPETE for the standard; the one with the smallest uncertainty supplies
 ///    the depth, ties going to the shallower (judged) depth (fail closed, since
 ///    allowed(depth) grows with depth); the cell meets when that uncertainty is
-///    <= standard.allowed(depth); a covered cell where no source competes does
+///    <= standard.allowed(max(depth, 0)), the judged depth; a covered cell
+///    where no source competes does
 ///    not meet;
 ///  - a standard that is not set is checked first: nothing meets it;
 ///  - per source: covered and meeting are judged on its own grid with its own

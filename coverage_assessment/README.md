@@ -355,7 +355,8 @@ drying rule* below):
 - to judge the standard only sources with a finite elevation **and** a finite
   uncertainty >= 0 compete; the one with the smallest uncertainty supplies the depth, ties
   going to the shallower judged depth (fail closed, since `allowed(depth)` grows with
-  depth); the cell meets when `u <= sqrt(a^2 + (b*depth)^2)`. A covered cell where
+  depth); the cell meets when `u <= sqrt(a^2 + (b*d)^2)` with `d = max(depth, 0)`, the
+  judged depth. A covered cell where
   nothing competes does not meet;
 - a standard that is **not set** (`a = b = 0`, or `a` or `b` NaN, negative or infinite)
   is checked first and nothing meets it, whatever the uncertainty. Such an area is
@@ -401,19 +402,22 @@ What an operator should know:
   `marine_simulation` in unh_marine_simulation), therefore no longer moves with the tide.
 - A per-source `area_meeting_standard` can only rise: a cell it did not judge before is
   now judged. The assessment's `area_meeting_standard` can **fall**, in one case: a cell
-  with a dried source and a submerged one where the dried source has the smaller
-  uncertainty. It supplies the verdict, judged at `a`, and fails where the submerged
+  with a dried source and a submerged one where the dried source has the smaller or an
+  equal uncertainty (a tie goes to the dried one, the shallower judged depth). It supplies the verdict, judged at `a`, and fails where the submerged
   source met `allowed(its depth)`; under the old rule the dried source did not compete.
   So that figure can still drop as the tide falls (test
   `ADriedWinnerCanLowerTheUnionMeetingArea`).
-- A wrong tide, datum or sign no longer shows as a drop in `area_covered`. It shows only
+- A wrong tide, datum or sign no longer shows as a drop in `area_covered`. It can show only
   in `area_meeting_standard` (cells judged at the wrong depth, dried cells at `a`) and in
   the above-surface WARN and count below, which see only cells more than 1 m above the
-  surface. A surface off by less than that shows in the standard alone.
+  surface. A surface off by less than that can show in the standard alone, and need not show
+  there either (a dried cell that still passes at `a`).
 - A missing or stale surface still stops the pass: `assessArea` refuses a non-finite
   surface, and the node skips the pass, keeping the last assessment published, when the
-  tide transform cannot be looked up, is not finite, or is older than
-  `water_surface_max_age` (*Water surface*, above). A static tide transform has no age,
+  tide transform cannot be looked up, is not finite, is older than
+  `water_surface_max_age`, or fails the other checks of *Water surface*, above (the tide
+  boat beyond `water_surface_max_boat_distance`, a misconfigured surface frame). A static
+  tide transform has no age,
   so a wrong static surface is not caught by that check.
 - The `marine_interfaces` message comments (`CoverageAssessment.msg`,
   `CoverageContribution.msg`) and `docs/interfaces.md` in unh_marine_autonomy still state

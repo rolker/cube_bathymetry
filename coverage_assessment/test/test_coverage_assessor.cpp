@@ -630,7 +630,8 @@ TEST(CoverageAssessor, ADriedWinnerCanLowerTheUnionMeetingArea)
 {
   // The one case where the drying rule lowers the union's area_meeting_standard:
   // a cell with a dried source and a submerged one, where the dried one has the
-  // smaller uncertainty. It supplies the verdict, judged at depth 0 (allowance
+  // smaller or an equal uncertainty (a tie goes to the dried one). It supplies
+  // the verdict, judged at depth 0 (allowance
   // a), and fails where the submerged source meets allowed(its depth). Under
   // the old rule (depth >= 0 to cover and compete) the dried source did not
   // compete and the cell met.
