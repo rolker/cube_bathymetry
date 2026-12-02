@@ -1591,8 +1591,12 @@ private:
     return true;
   }
 
-  // The grid stamp: the sheet's last-update time (steady-clock ns), matching the
-  // pre-#70 publish.
+  // The grid stamp: the sheet's last-update time, matching the pre-#70 publish. That
+  // is the header stamp (ns) of the latest soundings message that changed the sheet
+  // (pingCallback, GeoMapSheet::addSoundings), carried in a steady_clock time_point
+  // but not read from the steady clock: it is on the soundings' clock. The
+  // coverage_assessment reset gate relies on that (a grid of the session before the
+  // CUBE's reset is stamped no later than the scorer's reset, on the same clock).
   std::int64_t sheetStampNs() const
   {
     auto epoch = std::chrono::time_point<std::chrono::steady_clock>{};
