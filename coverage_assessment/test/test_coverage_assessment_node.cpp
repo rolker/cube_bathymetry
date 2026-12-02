@@ -2456,7 +2456,7 @@ TEST_F(NodeTest, TheGateClearsWhenTheSimClockIsSetBack)
   h.spinFor(0.3);
   const uint64_t ignored = h.node_->stats().grids_before_reset;
   ASSERT_TRUE(h.spinUntil(
-      [&]() {return countLog("reads earlier than the reset") >= 1u;}, 10.0,
+      [&]() {return countLog("cannot be compared with the reset") >= 1u;}, 10.0,
       [&]() {h.publishGrid("A", stamped(grid, sim(10.0)));}))
     << "the gate kept ignoring the source after the clock was set back";
   h.spinFor(0.3);
@@ -2520,14 +2520,14 @@ TEST_F(NodeTest, AnOldTimelineGridAfterTheSimClockIsSetBackIsStillIgnored)
       [&]() {h.publishGrid("A", stamped(grid, sim(999.5)));}))
     << "a grid of the old timeline cleared the gate after the clock was set back";
   h.spinFor(0.5);
-  EXPECT_EQ(countLog("reads earlier than the reset"), 0u)
+  EXPECT_EQ(countLog("cannot be compared with the reset"), 0u)
     << "the gate cleared on a grid of the old timeline";
   EXPECT_EQ(h.node_->heldCellCount(), 0u) << "a grid of the old timeline was folded in";
 
   // The new timeline: stamped no later than the clock, it clears the gate.
   const uint64_t ignored = h.node_->stats().grids_before_reset;
   ASSERT_TRUE(h.spinUntil(
-      [&]() {return countLog("reads earlier than the reset") >= 1u;}, 10.0,
+      [&]() {return countLog("cannot be compared with the reset") >= 1u;}, 10.0,
       [&]() {h.publishGrid("A", stamped(grid, sim(10.0)));}));
   h.spinFor(0.3);
   EXPECT_EQ(h.node_->stats().grids_before_reset, ignored)
