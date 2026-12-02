@@ -1231,3 +1231,102 @@ Part 4, pull request #193. CI's Jazzy job passed on the pushed head `25e2a04` (5
 **Mode**: enforce
 **Scope**: package
 **Conditions**: latest Integrated Review entry is at `4a7e336`, not the PR head `25e2a04` (stale review: touches `README.md`, which is not a merge-time document file)
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-01 23:33 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `fea3566`
+**Plan**: `.agent/work-plans/issue-188/plan.md` at `21dd3aa`, Part 5, as corrected by the Plan Review (2026-12-01 15:39) and the Checkpoint (2026-12-01 18:33: two pull requests; the owner takes the field drying rule as it is)
+**Commits**: a43f6fb (merge), 5bd716f, ab4ad18, 50e649f, fea3566
+
+Part 5, the drying rule. Part 4 is merged (#193).
+
+### Actions
+- [x] Merge, hashes kept: fetched `refs/remotes/gitcloud/jazzy` from the scratch bare clone into `refs/tmp/field`, `git merge --no-ff ff47b98`, deleted the ref; no remote added. Conflicts: none (the expected conflicts with part 4 did not arise: part 4 changed `coverage_assessment_node.hpp` and `coverage_assessment/README.md` in other places; the node takes only the field's new above-surface WARN text, the README the field's rule text next to part 4's reset-gate section, unchanged). Part 4's gate code and tests are untouched. The merge changes exactly `AGENTS.md`, `coverage_assessment/README.md`, `coverage_assessor.h`, `coverage_assessment_node.hpp`, `coverage_assessor.cpp`, `test_coverage_assessor.cpp`. `31aea50`, `f874ba2`, `fef36ef`, `ff47b98` are all ancestors of HEAD (`git merge-base --is-ancestor`); `ff47b98` is the field branch's tip, so the whole field branch is contained (a43f6fb)
+- [x] Test `MixedDriedAndSubmergedCellsKeepTheInvariantsAtEveryTide` (`test_coverage_assessor.cpp`): two sources, columns dried-only meeting, dried-only failing, both (dried winner fails), submerged-only, none; exact figures and per-column verdicts at surface 0, then at eight surfaces from -20 to +20 m: covered, per-source covered and unique constant, `expectInvariants` at each (meeting <= covered <= total, per-source areas at most the assessment's, sum of unique at most covered, verdict counts). Not a fix; on the pre-merge assessor it fails (covered 40 instead of 80, and so on) (5bd716f)
+- [x] Test `ADriedWinnerCanLowerTheUnionMeetingArea`: a = 0.5, b = 0.1; A elevation +0.5 u 0.55, B elevation -10 u 0.6. Surface 3: union meets 100 (A at depth 2.5 meets and wins). Surface -1: A dries (depth -1.5, 100 cells above the surface), judged at a, fails and still wins: union meets 0 while B alone meets 100; covered stays 100; same in either source order. Pins behaviour, not a fix; on the pre-merge assessor it fails at the union figure (`area_meeting_standard` 100 instead of 0, line 656), which shows this is the change the plan review named (ab4ad18)
+- [x] `coverage_assessor.h:87` said the rules are "exactly those of" the message comments; now names the coverage rule as the exception pending those comments. Comment only, no test (50e649f)
+- [x] README `coverage_assessment/README.md` (fea3566): new section *The drying rule*: the old and new rules stated exactly (where the clamp applies); operator notes: `area_covered`, per-source covered and unique no longer depend on the surface, so the demo's automatic reset (the `demo_auto_reset` node's `coverage_threshold`, launch argument `auto_reset_coverage_threshold`, unh_marine_simulation; named by parameter, from the field `marine_simulation` README and `demo_params.yaml`) no longer moves with the tide; per-source meeting can only rise, the union's can fall in the one case (test named); a wrong tide, datum or sign shows only in `area_meeting_standard` and the above-surface WARN (cells more than 1 m above); a missing or stale surface still stops the pass, a static tide transform has no age; the `marine_interfaces` message comments and `docs/interfaces.md` in unh_marine_autonomy still state the old rule (from unh_marine_autonomy#406) until updated there. "The judging rules are those of the message comments" now names the exception; the invariants paragraph names the per-source ones; the WARN paragraph says the WARN and `area_meeting_standard` (not the WARN alone) are the remaining signals. The top-level `README.md` does not state the rule (checked), so it is unchanged.
+
+### Review answers
+- 3a, consistency: none found inconsistent. `coverage_assessor.cpp:82-109`: coverage needs only a finite elevation (`:82`); the raw depth is used only for the above-surface count (`:88`, a strict `< -1 m` test, as intended); `judged = max(depth, 0)` (`:101`) is computed before both the per-source test (`:102`) and the union's tie-break and winner depth (`:105-108`), and the union verdict uses `win_depth`, the judged depth (`:122`). `area_unique` (`:119-120`) and per-source covered (`:93`) depend only on coverage. No other code reads depth: `assessment_raster.cpp` uses the verdicts only; the node only passes `h_surface` and logs the count (`coverage_assessment_node.hpp:1670-1676`). `standard.allowed()` squares `b*depth`, but no raw negative depth reaches it now.
+- 3b, invariants: they hold by construction (a source's covered and meeting are counted only where it covers, union meeting only where covered); the field test `UniqueAndPerSourceCountDriedCells` checked them on one mixed grid with no failing or uncovered cells; the new test checks them across tides with every cell kind.
+- 3c: pinned by `ADriedWinnerCanLowerTheUnionMeetingArea` and stated in the README. The message comments already allow a single source's `area_meeting_standard` above the assessment's (`CoverageContribution.msg` 21-23), so no stated invariant breaks.
+- 3d: `assessArea` throws on a non-finite surface (`coverage_assessor.cpp:36-38`); the node never reaches it then: `waterSurface` returns `kUnavailable` for a failed lookup or a non-finite height (`coverage_assessment_node.hpp:1407`, `:1417-1419`) and `kStale` when the tide or tide boat transform is older than `water_surface_max_age` (30 s, `tooOld` `:1387-1395`); the tick then skips the pass and the last assessment stays published (`:1594-1621`). So no cell is counted against a missing or stale surface. Coverage itself no longer depends on the surface at all; only the standard and the above-surface count do. A static tide transform (stamp 0) is never judged stale (`:1390`), as before.
+
+### Found in the field code
+- The stale "exactly those of the message comments" claims (header and README), fixed above. Nothing else wrong and certain.
+- Note: running the test binary with only `env.sh` sourced loads the older `libcoverage_assessment_core.so` from `~/project11/rolling/sensors/install` (7 of 34 failures, the new-rule tests); with the scratch install's `setup.bash` sourced it loads the new one. All results below are with the scratch install sourced (checked with `ldd`).
+
+### Proposed for #189
+1. **A wrong surface under 1 m shows only in the standard.** With the drying rule, the above-surface WARN (cells more than 1 m above the surface) and `area_meeting_standard` are the only signs of a wrong tide, datum or sign; an error under 1 m reaches neither the count nor coverage. Consider a WARN on the fraction of an area's covered cells above the surface at all (any negative depth), or on a sudden jump of the count, so a datum fault does not need a 1 m error to show.
+2. **A static tide transform is never stale.** `tooOld` returns false for stamp 0 (`coverage_assessment_node.hpp:1390`), so a static `map_tide` (a test or a misconfigured launch) is used for ever. Before the drying rule a wrong static surface also showed as lost coverage; now only in the standard. Consider a one-time WARN when the water surface transform is static.
+
+### Verification (Rolling, this machine; Jazzy not built here, CI's Jazzy job is the check; C++17, no newer rclcpp or gtest API)
+- `colcon --log-base <scratch>/log build --packages-select coverage_assessment --parallel-workers 4 --build-base <scratch>/build --install-base <scratch>/install --allow-overriding coverage_assessment` (in `sensors_ws`, after `source ../env.sh`): `Summary: 1 package finished [40.9s]` (clean build at `fea3566`)
+- `./test_coverage_assessor`: `[  PASSED  ] 34 tests.` after the merge (as the field says; 30 before), `[  PASSED  ] 36 tests.` at `fea3566`; 60 shuffled runs after the merge with no failure
+- Old-rule checks: both new tests fail on the pre-merge `coverage_assessor.cpp` (restored, rebuilt, 36 pass)
+- `ROS_DOMAIN_ID=87 ./test_coverage_assessment_node`, 5 runs in a row at `fea3566`: 5 of 5 `[  PASSED  ] 67 tests.` (67 before this part; the merge adds no node test)
+- `ament_uncrustify` and `ament_cpplint` on `coverage_assessor.cpp`, `coverage_assessor.h`, `coverage_assessment_node.hpp`, `test_coverage_assessor.cpp`: `No problems found` each
+- Scratch build, install and log folders removed.
+
+### Not done
+- Push, `pre-commit run --all-files`: not this phase. The unh_marine_autonomy issue for the message comments and `docs/interfaces.md`: not opened (as directed).
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-01 23:41 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+
+**Branch**: feature/issue-188 at `c9e4e83`
+**Base**: origin/jazzy
+**Depth**: Standard (reason: 7 files, about 390 lines, a scoring rule change in the core; part 5 of 5)
+**Must-fix**: 0 | **Suggestions**: 4
+**Round**: 1 | **Ship**: recommended — no must-fix findings; remaining suggestions can be applied or tracked
+
+Specialists: static reading of the full changed files; Claude adversarial (fresh subagent); cross-model gemini and codex (both complete, no must-fix). Governance and plan drift: no concern (part 4 is on `origin/jazzy`; the top-level README does not state the rule, checked).
+
+Checked from the code (`coverage_assessor.cpp:80-127`): one coverage test, a finite float elevation (`:82`), used for per-source covered, union covered and `area_unique`; NaN and +-inf do not cover, and the accumulator never stores a non-finite elevation (`source_accumulator.cpp:177-189`); `h_surface` is finite (`:36`), so `depth` is finite. One judged depth, `max(depth, 0)` (`:101`), used for the per-source test, the tie-break and the winner's depth; the union verdict (`:122`) uses it. The equal-uncertainty tie gives the dried source (judged 0), the smaller allowance: fail closed, order-independent. Invariants hold by construction; `expectInvariants` checks all three stated ones plus verdict counts, and the new tests fail on the old rule. Above-surface count: raw depth, strict `< -1 m`, metres, positive down: correct. Surface: unavailable, non-finite, stale, too far or misconfigured skips the whole pass (`coverage_assessment_node.hpp:1590-1621`), keeping the last assessment published; `area_covered` no longer depends on the surface but is withheld with the rest (stricter than needed, safe). No other place in the repository states or relies on the old rule (grep for "depth >= 0", "above the water surface", "dries", "not covered"; launch, config, `bag_to_geotiff` clean).
+
+Ran (Rolling, scratch build/install, scratch `setup.bash` sourced, `ldd` confirmed the scratch `libcoverage_assessment_core.so`): `colcon build --packages-select coverage_assessment --parallel-workers 4`: 1 package finished; `test_coverage_assessor`: 36 passed, and 20 shuffled repeats all passed; `ROS_DOMAIN_ID=87 test_coverage_assessment_node`: 67 passed. Not run: Jazzy build (CI is the check; nothing beyond C++17 and `<algorithm>`'s `std::max` on two doubles). Scratch removed.
+
+Notes for the owner (not findings): (1) the old `depth >= 0` test also kept out a finite elevation far above the surface (a source with a sign or datum fault, or a positive finite sentinel); such a cell now counts as covered and shows only in the above-surface WARN and count. No producer in this repository emits a finite sentinel (`grid_projection.cpp` writes only snapshot cells; others are NaN). (2) Since coverage no longer needs the surface, the node could publish `area_covered` while the surface is unavailable or stale; today it withholds the whole pass.
+
+### Findings
+- [ ] (suggestion) README "can fall, in one case: ... the dried source has the smaller uncertainty" also happens at equal uncertainty (the tie goes to the dried source; `DriedAndSubmergedWithEqualUncertaintyTheDriedOneSuppliesTheVerdict` shows it): say "the smaller or an equal uncertainty"; same in the test comment — `coverage_assessment/README.md:401-403`, `coverage_assessment/test/test_coverage_assessor.cpp:631-633`
+- [ ] (suggestion) The meets formula still reads with the raw depth: "`<= standard.allowed(depth)`" and "`u <= sqrt(a^2 + (b*depth)^2)`"; write the judged depth `max(depth, 0)` — `coverage_assessment/include/coverage_assessment/coverage_assessor.h:101-102`, `coverage_assessment/README.md:357-358`
+- [ ] (suggestion) Operator notes overstate: a wrong surface "shows only in" `area_meeting_standard` and the WARN, but a sub-metre error can change neither (a dried cell that still passes at `a`): say "can show only in"; and "a missing or stale surface still stops the pass" lists lookup failure, non-finite, stale, but the pass also stops when the tide boat is too far or the surface is misconfigured — `coverage_assessment/README.md:409-417`
+- [ ] (suggestion) Optional: a node-level test with an above-surface cell just over `a`, checking the published assessment (covered, below standard) and `coverage_grid.meets_standard` 0 at that cell, not NaN; the core tests cover the rule, the raster uses only the verdicts — `coverage_assessment/test/test_coverage_assessment_node.cpp`
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 08:47 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: publish
+
+Part 5. Round 1 of part 5's pre-push review approved the branch (0 must-fix, 4 suggestions). The host applied the three wording suggestions in one text-only commit after the review (`dd00cce`; cpplint and uncrustify clean on the two C++ files; no rebuild, comments only); the fourth (an optional node-level test) is not done. Asked whether to push and open the pull request; owner's answer: "Push and open the PR (Recommended)", saying `Closes #188`. Asked whether to open the unh_marine_autonomy issue for the stale interface comments; owner's answer: "Open it" (rolker/unh_marine_autonomy#443). Asked whether to post part 5's four items to #189; owner's answer: "Post to #189" (items 23 to 26).
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 09:02 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: merge
+**Decision**: merge
+
+Part 5, pull request #194. CI's Jazzy job passed on the pushed head `2fcdbad` (56 and 15 test programs; test_coverage_assessor and test_coverage_assessment_node passed): the first Jazzy compile of this part. No PR-mode review round was run; the host's text-only wording commit `dd00cce` had no review, and the owner was told so. Asked: "Merge it?" Owner's answer: "Merge now (Recommended)". This is the last part: the field branch's tip `ff47b98` is contained in `jazzy` after the merge.
+
+## Merge (report-only)
+**Status**: complete
+**When**: 2026-12-02 09:03 -05:00
+**By**: merge_pr.sh (Claude Code Agent)
+
+**PR**: #194 at `2fcdbad`
+**Mode**: enforce
+**Scope**: package
+**Conditions**: latest Integrated Review entry is at `4a7e336`, not the PR head `2fcdbad` (stale review: touches `AGENTS.md`, which is not a merge-time document file)

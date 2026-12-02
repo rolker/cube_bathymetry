@@ -53,6 +53,12 @@ Robustness is not optional.
   eviction persists to the durable store *before* dropping from RAM. The live
   tile store is a derived product for the live view, not the record: the raw
   bags and offline processing are.
+- **coverage_assessment: drying ground is covered**: a cell counts as covered
+  when any source has a finite elevation there, whatever the tide; the standard
+  judges a cell above the surface at depth 0 (allowance `a`). This was the
+  project lead's decision (2026-10-23), replacing a "depth >= 0" rule, and it
+  departs from the `marine_interfaces` message comments until those are
+  updated. Do not reintroduce a tide-dependent coverage test.
 - **CI is industrial_ci with a prebaked GHCR deps image**:
   `.github/workflows/ci.yml` (build/test), `.github/workflows/ci-image.yml`
   (image publish), and `.github/ci/Dockerfile` must stay in sync —

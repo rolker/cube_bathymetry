@@ -6,7 +6,10 @@ under [unh_marine_autonomy#403](https://github.com/rolker/unh_marine_autonomy/is
 and was built for the Ocean Discovery Day scoreboard; the message family
 (`SurveyArea`, `SurveyStandard`, `CoverageAssessment`, `CoverageContribution`) is in
 `marine_interfaces` and its comments are the contract. Where this text and a message
-comment differ, the message wins.
+comment differ, the message wins, with one exception, pending a change to those comments:
+the coverage rule (see *Rasterising and judging*). The messages still say a source covers
+a cell when it has a finite depth >= 0; this node counts any finite elevation, so seafloor
+that dries at low tide stays covered (decided 2026-10-23).
 
 The node is generic by name: it reads any `grid_map_msgs/GridMap` that carries an
 `elevation` and an `uncertainty` layer, not only CUBE's. It is a lifecycle node,
@@ -282,6 +285,12 @@ The depth of a cell is `h_surface - elevation`, metres, positive down (the sign 
 checked against the chart grid in the simulation: depths came out positive and within
 about 0.2 m median of it).
 
+Coverage does not depend on the surface: any finite elevation covers. The surface sets
+the depth the **standard** is judged at, and the above-surface count below. A pass that
+cannot trust the surface therefore still publishes nothing, rather than coverage without
+the standard: `CoverageAssessment` has no way to say "standard not judged", and a zero
+`area_meeting_standard` would read as "surveyed, but not to standard".
+
 **Which boat's tide.** One, named by `water_surface_frame`, applied to every source. That
 is an assumption, valid over an area of a few kilometres in one body of water. Its
 consequences:
@@ -328,16 +337,27 @@ edge is in, on an upper or right edge is out. So a `w` metre rectangle holds exa
 cells. `area_total` is the cell count times `cell_size^2`: the rasterised polygon, not
 its geodetic area. A polygon smaller than a cell is valid and has `area_total` 0.
 
-The judging rules are those of the message comments:
+The judging rules are those of the message comments, except the first three below,
+which state the drying rule (the messages still state the rule it replaced; see *The
+drying rule* below):
 
-- a source **covers** a cell when it has a finite depth >= 0 there (a cell above the
-  surface has no survey depth; uncertainty is not needed for coverage); the cell is
-  covered when any source covers it;
-- to judge the standard only sources with a finite depth >= 0 **and** a finite
+- a source **covers** a cell when it has a finite elevation there, whatever the sign
+  of the depth against the current surface: seafloor that dries at low tide is surveyed
+  seafloor, so a cell surveyed at high water stays covered when the tide falls (decided
+  2026-10-23; until then a cell needed a depth >= 0, and about 0.5 percentage points of
+  the demo area dropped out at each low water). Uncertainty is not needed for coverage;
+  the cell is covered when any source covers it;
+- the standard is judged at `max(depth, 0)`: a cell above the surface (a drying height)
+  gets the allowance at depth 0, which is `a`, the smallest the standard allows anywhere.
+  That fails closed, and it agrees with IHO S-44 (Edition 6.1.0, 3.2.2): in a drying zone
+  that is navigable at high tide the uncertainty "must not exceed" that specified for the
+  submerged area outside it;
+- to judge the standard only sources with a finite elevation **and** a finite
   uncertainty >= 0 compete; the one with the smallest uncertainty supplies the depth, ties
-  going to the shallower depth (fail closed, since `allowed(depth)` grows with depth);
-  the cell meets when `u <= sqrt(a^2 + (b*depth)^2)`. A covered cell where nothing
-  competes does not meet;
+  going to the shallower judged depth (fail closed, since `allowed(depth)` grows with
+  depth); the cell meets when `u <= sqrt(a^2 + (b*d)^2)` with `d = max(depth, 0)`, the
+  judged depth. A covered cell where
+  nothing competes does not meet;
 - a standard that is **not set** (`a = b = 0`, or `a` or `b` NaN, negative or infinite)
   is checked first and nothing meets it, whatever the uncertainty. Such an area is
   accepted, scored for coverage, and published with `area_meeting_standard` 0, as
@@ -350,15 +370,73 @@ The judging rules are those of the message comments:
 
 Output fields are `area_total`, `area_covered`, `area_meeting_standard` and the
 per-source `area_covered`, `area_meeting_standard`, `area_unique`, all in m^2. The
-invariants `meeting <= covered <= total` and `unique <= covered` hold. `sources` keeps
-the order of `grid_topics` in every message. `SurveyArea.priority` is not used.
+invariants `meeting <= covered <= total` and `unique <= covered` hold, every source's
+`area_covered` is at most the assessment's, and so is the sum of `area_unique`; a single
+source's `area_meeting_standard` can exceed the assessment's (the union takes the verdict
+from the smallest uncertainty). `sources` keeps the order of `grid_topics` in every
+message. `SurveyArea.priority` is not used.
+
+### The drying rule
+
+Decided by the project lead on 2026-10-23 (field commit `fef36ef`), imported under
+[#188](https://github.com/rolker/cube_bathymetry/issues/188). With `depth =
+h_surface - elevation`:
+
+- **old rule**: a source covered a cell only when its depth there was finite and >= 0;
+  only such sources competed for the standard, and the standard was judged at that
+  (non-negative) depth. A cell above the water surface was not covered and not judged.
+- **new rule**: a source covers a cell when it has a finite elevation there, whatever the
+  tide; only sources with a finite elevation and a finite uncertainty >= 0 compete; the
+  standard is judged at `max(depth, 0)`, so a cell above the instantaneous water surface
+  gets the allowance at depth 0, `a`; a tie between equal uncertainties goes to the
+  shallower judged depth. The clamp is applied before the tie-break and before the
+  standard test, for the union and per source alike. There is no parameter for the old
+  rule.
+
+What an operator should know:
+
+- `area_covered`, each source's `area_covered` and `area_unique` no longer fall at low
+  water: they no longer depend on the water surface at all. The demo's automatic reset,
+  which fires on `area_covered / area_total` reaching the `demo_auto_reset` node's
+  `coverage_threshold` parameter (launch argument `auto_reset_coverage_threshold`,
+  `marine_simulation` in unh_marine_simulation), therefore no longer moves with the tide.
+- A per-source `area_meeting_standard` can only rise: a cell it did not judge before is
+  now judged. The assessment's `area_meeting_standard` can **fall**, in one case: a cell
+  with a dried source and a submerged one where the dried source has the smaller or an
+  equal uncertainty (a tie goes to the dried one, the shallower judged depth). It supplies the verdict, judged at `a`, and fails where the submerged
+  source met `allowed(its depth)`; under the old rule the dried source did not compete.
+  So that figure can still drop as the tide falls (test
+  `ADriedWinnerCanLowerTheUnionMeetingArea`).
+- A wrong tide, datum or sign no longer shows as a drop in `area_covered`. It can show only
+  in `area_meeting_standard` (cells judged at the wrong depth, dried cells at `a`) and in
+  the above-surface WARN and count below, which see only cells more than 1 m above the
+  surface. A surface off by less than that can show in the standard alone, and need not show
+  there either (a dried cell that still passes at `a`).
+- A missing or stale surface still stops the pass: `assessArea` refuses a non-finite
+  surface, and the node skips the pass, keeping the last assessment published, when the
+  tide transform cannot be looked up, is not finite, is older than
+  `water_surface_max_age`, or fails the other checks of *Water surface*, above (the tide
+  boat beyond `water_surface_max_boat_distance`, a misconfigured surface frame). A static
+  tide transform has no age,
+  so a wrong static surface is not caught by that check.
+- The `marine_interfaces` message comments (`CoverageAssessment.msg`,
+  `CoverageContribution.msg`) and `docs/interfaces.md` in unh_marine_autonomy still state
+  the old rule, which came from
+  [unh_marine_autonomy#406](https://github.com/rolker/unh_marine_autonomy/issues/406),
+  until they are updated there. Until then this node departs from the stated interface
+  on this rule only.
 
 ### Negative depths are never hidden
 
-A cell whose depth is negative (the seabed "above" the surface) is not covered. Each
-assessment counts the cells with depth below -1 m inside the areas and logs a throttled
-WARN with the count and the surface height used, so a wrong sign, datum or stale tide
-cannot pose as a plausible verdict. The count is in the status line.
+A cell whose depth is negative (the seabed "above" the surface) is covered and judged at
+depth 0 (above). Each assessment counts the cells with depth below -1 m inside the areas
+and logs a throttled WARN with the count and the surface height used, so a wrong sign,
+datum or stale tide cannot pose as a plausible verdict. The count is in the status line.
+Drying ground at low water raises the count too, so read it against the tide: a count
+that stays well above zero at high water, or that covers most of an area, points at the
+sign, datum or tide. Since such cells now count as covered, this WARN and
+`area_meeting_standard` are the only signals of those faults left; before 2026-10-23
+they also showed as missing coverage.
 
 ### When it assesses
 
@@ -427,7 +505,8 @@ above-surface count and the number of caught callback exceptions. The same count
 `colcon test --packages-select coverage_assessment` (build `cube_bathymetry` first; the
 package has a `test_depend` on it so `colcon build --packages-up-to coverage_assessment`
 does). The core has gtest suites for the polygon fill, the accumulator, the assessor and
-registry, and the coverage raster. The wrapper has `test_frame_chain` (the polygon
+registry (including cells that dry as the tide falls and their depth-0 judgement), and
+the coverage raster. The wrapper has `test_frame_chain` (the polygon
 projection against `cube::geoGridsToGridMap`) and `test_coverage_assessment_node`, which
 runs the real node over a static TF broadcaster and synthetic grids on its own
 `ROS_DOMAIN_ID` (86) with localhost-only discovery and checks exact numbers, two sources
