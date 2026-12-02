@@ -1211,3 +1211,13 @@ Rolling only (Jazzy cannot be built here; CI's Jazzy job is the Jazzy check). `c
 **Decision**: publish
 
 Part 4. The small fix pass the owner chose at the previous checkpoint is done (last fix commit `04dd203`; one code change, `5957f7f`: the gate is cleared and the stamp recorded only after the grid converts). Per that answer the branch is pushed and the pull request opened with CI as the check and no further review round.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 23:20 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: merge
+**Decision**: merge
+
+Part 4, pull request #193. CI's Jazzy job passed on the pushed head `25e2a04` (56 and 15 test programs; test_coverage_assessment_node passed, including the sim-clock set-back test): the first Jazzy compile of this part. No PR-mode review round was run; the last fix pass had no review, and the owner was told so. Asked: "Merge it?" Owner's answer: "Merge now (Recommended)".
