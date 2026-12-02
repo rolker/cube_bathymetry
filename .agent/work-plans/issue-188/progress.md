@@ -1176,3 +1176,28 @@ Cross-model: gemini and codex both complete. Not adopted: codex 1 (an old grid s
 **Decision**: address
 
 Part 4. Round 2 of part 4's pre-push review approved the branch (0 must-fix, 9 suggestions). Asked how to publish; owner's answer: "Small fix pass, then push (Recommended)": suggestions 1 to 4 and 6 to 9 are fixed (4 is the one code change: clear the gate and record the stamp only after the grid converts), then the branch is pushed and the pull request opened with CI as the check and NO further review round. Suggestion 5 and the three items proposed by the fix pass go to #189; owner's answer: "Post to #189 (Recommended)" (posted).
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-01 23:02 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `04dd203`
+**Addressed**: Local Review (Pre-Push) at `7e07a16` (2026-12-01 19:45 -05:00)
+**Commits**: 44e52fa, 84b9231, 5957f7f, f34ffcb, 5859153, 24fc16e, 3755d60, da5f863, 04dd203
+
+Small fix pass on part 4 (owner: no review round follows; CI is the further check).
+
+### Actions
+- [x] Drain before reading `ignored` in the set-back test (`h.spinFor(0.3)`) — `coverage_assessment/test/test_coverage_assessment_node.cpp:2455` (44e52fa)
+- [x] Stale comments to the at-or-before rule and positive stamps: `grids_before_reset` doc, the reset's gate comment, the 60 s WARN comment (f34ffcb); the `last_stamp_ns` doc with the conversion fix (5957f7f) — `coverage_assessment/src/coverage_assessment_node.hpp:97`
+- [x] Tests match "cannot be compared with the reset", only in the clearing WARN — `coverage_assessment/test/test_coverage_assessment_node.cpp:2523` (84b9231)
+- [x] The gate only judges before the conversion (old stamps still dropped there); onGrid records `last_stamp_ns` and clears the gate, with the same log line, only after the grid has converted (`GatePass`, `clearResetGateOnGrid`). A grid that converts is handled as before; a grid the gate ignores no longer records its stamp either. New test `AFreshGridThatFailsTheConversionDoesNotClearTheGate` (fresh stamp an hour ahead, more layers than data): failed on the previous code ("a fresh grid that failed the conversion cleared the gate"), passes now; it also checks the next reset does not report the source as ahead. README follow-up in 24fc16e — `coverage_assessment/src/coverage_assessment_node.hpp:885` (5957f7f)
+- [x] Set-back tolerance and WARN escalation — `coverage_assessment/src/coverage_assessment_node.hpp:899` (deferred: posted on follow-up #189, items 20 and 22 of the 2026-12-01 comment on part 4)
+- [x] A grid stamped exactly at the reset costs until a sounding stamped after the reset changes the sheet; with /clock paused every grid at the reset tick is ignored until the clock moves (comment and README) — `coverage_assessment/src/coverage_assessment_node.hpp:873` (5859153)
+- [x] Latch test resends all three old grids; expected numbers unchanged (all ignored; the >= 6 wait is met in two rounds of three) — `coverage_assessment/test/test_coverage_assessment_node.cpp:2879` (3755d60)
+- [x] plan.md states the implemented rules (strictly after, by a grid that converts; after a set back only a stamp at or before the clock) — `.agent/work-plans/issue-188/plan.md` (04dd203)
+- [x] `sheetStampNs` comment: the soundings header stamp in a steady_clock time_point; the scorer's reset gate relies on it. Comment only — `cube_bathymetry/src/cube_bathymetry_node.hpp:1594` (da5f863)
+
+### Verification
+Rolling only (Jazzy cannot be built here; CI's Jazzy job is the Jazzy check). `colcon build --packages-select coverage_assessment --parallel-workers 4` with build, install and log bases in the scratchpad (removed after): `Summary: 1 package finished [38.3s]`. `test_coverage_assessor`: `[  PASSED  ] 30 tests.` `ROS_DOMAIN_ID=87 test_coverage_assessment_node`, 10 runs in a row: `[  PASSED  ] 67 tests.` each run (66 before + 1 new). `ament_uncrustify` and `ament_cpplint` on `coverage_assessment_node.hpp`, `test_coverage_assessment_node.cpp`, `cube_bathymetry_node.hpp`: `No problems found` each.
