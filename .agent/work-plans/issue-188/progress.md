@@ -1097,3 +1097,38 @@ Cross-model: gemini and codex both complete. Not adopted: gemini 4 (include orde
 - [x] (suggestion) The gate clears on per-topic ordering, but reliable delivery is ordered only per writer. A CUBE process restart, with old and new writers overlapping on one topic, can deliver a fresh grid before an old one. State the single-writer assumption in the README, or keep the cutoff past the first fresh grid — `coverage_assessment/src/coverage_assessment_node.hpp:888`
 - [x] (suggestion) The README says dropping the first fresh grid or two "costs nothing" because the CUBE resends its window. A tile that leaves the window (`ca_window_radius_m`) before the first accepted grid is not resent, so say "nearly nothing" and name that case — `coverage_assessment/README.md:140`
 - [x] (suggestion) The more-than-60-s WARN repeats every 10 s for as long as a healthy CUBE that was not reset stays idle after a scorer-only reset, and it names the wrong cause. This is already #189 item 2. Consider also making it a WARN once per gate and an INFO after that — `coverage_assessment/src/coverage_assessment_node.hpp:904`
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-01 19:38 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-188 at `871dbca`
+**Addressed**: Local Review (Pre-Push) at `43d48d6` (2026-12-01 19:10 -05:00)
+**Commits**: 97cc8b4, f4ef121, e0fa743, 6f92f01, 1cb63ce, fd9848b, e9c790b, 3dec063, 871dbca
+
+### Actions
+- [x] (must-fix) A grid stamped exactly at the reset is an old one: `stamp_ns > reset_gate_ns`; the SourceState and ignoredByResetGate comments, the reset's answer ("a grid stamped at or before the reset is ignored") and the README say so. New test `AGridStampedExactlyAtTheResetIsIgnored` (`/clock` held at T = 1000 s across the reset, no set back: three grids stamped T ignored and the gate stays armed; one stamped T + 0.5 s clears it; then a grid stamped T is used). Fails with the old `>=` (local revert, rebuilt: "a grid stamped exactly at the reset was not judged an old one"), passes restored. No other test stamps a fresh grid exactly at the reset (real-clock tests stamp `io_->now()` after it; the sim tests stamp before the reset or on the set-back timeline) — `coverage_assessment_node.hpp` (97cc8b4)
+- [x] (suggestion) Set-back branch: while the node clock reads earlier than the gate, only a grid stamped no later than that clock clears it (WARN now also gives the grid's stamp); one stamped after it is from the old timeline, counted in `grids_before_reset` and ignored, with its own throttled INFO. The legitimate case still clears (field test's grids stamped 10 s with the clock at 10 s). New test `AnOldTimelineGridAfterTheSimClockIsSetBackIsStillIgnored` (asserted on counters and the WARN, so it runs on Rolling); fails with the old code ("a grid of the old timeline cleared the gate after the clock was set back"), passes restored. README states the residual: an old grid stamped before a set-back clock is not told from a new one (a small system-clock step back while old grids drain), and a new-timeline grid stamped ahead of the node clock waits for the next — `coverage_assessment_node.hpp` (f4ef121)
+- [x] (suggestion) Negative stamp: nanoseconds computed as `onArea` does; `stamp_ns <= 0` is unjudged (no gate, no clear, not recorded as `last_stamp_ns`), and the conversion rejects it per source as before. New test `ANegativeStampIsRejectedByTheConversionNotTheGate` (grids_rejected rises, callback_exceptions 0, gate still armed); fails on the previous code ("Unhandled exception in the grid callback") — `coverage_assessment_node.hpp` (e0fa743)
+- [x] (suggestion) `TheGateClearsWhenTheSimClockIsSetBack` asserts the gate's clearing first (the `reads earlier than the reset` WARN, `grids_before_reset` unchanged), then resends the static transforms and checks placement. It now passes on Rolling. The node's own loss of static TF on Rolling is unchanged and stays for #189 (the README does not claim otherwise) — `test_coverage_assessment_node.cpp` (6f92f01)
+- [x] (suggestion) Plan item 8: new test `GridsFromBeforeTheResetDoNotLatchTheHeldLimitAgain` (the latching grids, stamped before the reset, keep arriving after it: ignored, held 0, `withheld_held_limit` not rising, a fresh grid assessed at 100) — `test_coverage_assessment_node.cpp` (1cb63ce)
+- [x] (suggestion) Single-writer assumption stated in the README and the SourceState comment (fd9848b; e9c790b rewraps a comment line that fd9848b left over 100 columns) — `README.md`
+- [x] (suggestion) "costs nothing" now "costs nearly nothing", naming a tile that leaves the `ca_window_radius_m` window before the first accepted grid (README and the ignoredByResetGate comment) — `README.md` (3dec063)
+- [x] (suggestion) The 60 s WARN text names both causes (an unchanged sheet, a source on another clock); `AScorerOnlyReset...` asserts it. Repeat rate (every 10 s while idle; WARN once per gate then INFO) left as is — `coverage_assessment_node.hpp` (871dbca; deferred: rate to #189)
+
+### Proposed for #189 (updates the two items there)
+1. Rolling static TF loss on a sim clock set back: unchanged for the node. The field test now resends the static transforms after the jump (so it passes on both distributions); the node itself still cannot place grids after a simulation restart on Rolling until reconfigured.
+2. The 60 s reset-gate WARN: its text now names both causes (871dbca). Remaining: it repeats every 10 s for as long as a healthy CUBE that was not reset stays idle after a scorer-only reset; consider a WARN once per gate and INFO after.
+3. New: the set-back clearing cannot tell an old grid stamped before the set-back clock from a new one, so a small step back of the system clock while old grids drain can still fold one in. Option: clear on a set back only under `use_sim_time` (on the system clock, an NTP step back then costs the size of the step).
+
+### Verification (Rolling, this machine; Jazzy not built here, CI's Jazzy job is the check; C++17, no newer rclcpp or gtest API)
+- `colcon build --symlink-install --packages-select coverage_assessment --parallel-workers 4` with `--build-base`, `--install-base` and `--log-base` in the scratchpad (after `source ../env.sh`, in `sensors_ws`): `Summary: 1 package finished [37.7s]` (Rolling tf2_ros deprecation warnings only)
+- `./test_coverage_assessor`: `[  PASSED  ] 30 tests.`
+- `ROS_DOMAIN_ID=87 ./test_coverage_assessment_node`, 10 runs in a row: 10 of 10 `[  PASSED  ] 66 tests.` (62 before plus 4 new); `TheGateClearsWhenTheSimClockIsSetBack` passes on Rolling now
+- Old-code checks: items 1 and 2 (and 3) each failed on the previous code (local revert of the header, rebuilt) and passed restored
+- `ament_uncrustify` and `ament_cpplint` on `coverage_assessment_node.hpp` and `test_coverage_assessment_node.cpp`: `No code style divergence`, `No problems found`
+- Scratch build, install and colcon log folders removed.
+
+### Not done
+- Push, `pre-commit run --all-files`: not this phase.
