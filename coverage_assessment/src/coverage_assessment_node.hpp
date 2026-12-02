@@ -897,7 +897,10 @@ private:
   /// "No later than": a grid stamped exactly at the reset is an old one too (under
   /// use_sim_time a paused or coarse /clock can give the CUBE's last old grid the
   /// very tick the scorer resets on), so only a grid stamped after the reset clears
-  /// the gate; a fresh grid stamped exactly at it is ignored, which costs one cycle.
+  /// the gate. A fresh grid stamped exactly at it is ignored too, and so is every grid
+  /// of the source until a soundings message stamped after the reset changes its
+  /// sheet; with /clock paused, every grid stamped at the reset tick is ignored until
+  /// the clock moves.
   ///
   /// A zero stamp says nothing about when the grid was built, so the gate cannot
   /// judge it and lets it through, as before (and does not clear on it). Nor does it

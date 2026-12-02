@@ -134,7 +134,10 @@ while the CUBE's grids after its reset held 2 fresh tiles. So the reset records 
 on the node clock, and each source ignores a grid whose `header.stamp` is not later than
 that until the first grid of that source stamped after it, which clears the gate (a grid
 stamped exactly at the reset counts as an old one: under `use_sim_time` a paused or coarse
-`/clock` can give the CUBE's last old grid the very tick of the reset): one publisher's
+`/clock` can give the CUBE's last old grid the very tick of the reset; a fresh grid stamped
+exactly at the reset is ignored too, and so is every grid of the source until a soundings
+message stamped after the reset changes the CUBE's sheet, so with `/clock` paused every grid
+stamped at the reset tick is ignored until the clock moves): one publisher's
 grids arrive in the order they were written, so nothing built before the reset
 can follow it, and from there stamps are not looked at again (as before any reset). That
 assumes one writer per grid topic: reliable delivery is ordered per writer, not per topic,
