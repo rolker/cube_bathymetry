@@ -94,8 +94,10 @@ struct NodeStats
   uint64_t grids_unplaced = 0;
   /// not convertible, no elevation layer, or unusable geometry
   uint64_t grids_rejected = 0;
-  /// stamped before the last `~/reset` and delivered after it: the grids the
-  /// source built before ITS reset that were still queued (see SourceState::reset_gate_ns)
+  /// ignored by a source's reset gate: a positive stamp at or before the last
+  /// `~/reset` (while the node clock reads earlier than the reset, one after that
+  /// clock). The grids the source built before ITS reset that were still queued
+  /// (see SourceState::reset_gate_ns)
   uint64_t grids_before_reset = 0;
   uint64_t areas_received = 0;
   uint64_t areas_rejected = 0;
@@ -944,7 +946,7 @@ private:
       // A few seconds is the queue the gate exists for. Much more is either a source
       // that had not changed for that long before the reset, or one whose stamps are
       // not on this node's clock (a bag replayed without use_sim_time), whose grids
-      // would be ignored until the clock is set back.
+      // are ignored until one is stamped after the reset.
       if (before_s > kResetGateWarnSeconds) {
         RCLCPP_WARN(get_logger(),
           "Source '%s' (%s): ignoring a grid stamped %.3f s before the last reset (%lu so far). "
@@ -1135,9 +1137,9 @@ private:
       return false;
     }
     const std::size_t cells = heldCells();
-    // The reset gate (SourceState::reset_gate_ns): grids stamped before this are the
-    // old session's. Zero under use_sim_time before /clock starts, which arms no gate
-    // (no stamp is older than zero; a grid can only be stamped zero then anyway).
+    // The reset gate (SourceState::reset_gate_ns): grids with a positive stamp at or
+    // before this are the old session's. Zero under use_sim_time before /clock starts,
+    // which arms no gate (zero is none; a grid can only be stamped zero then anyway).
     const int64_t reset_ns = get_clock()->now().nanoseconds();
     std::string ahead;
     for (auto & source : sources_) {
