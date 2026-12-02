@@ -1310,3 +1310,13 @@ Notes for the owner (not findings): (1) the old `depth >= 0` test also kept out 
 **Decision**: publish
 
 Part 5. Round 1 of part 5's pre-push review approved the branch (0 must-fix, 4 suggestions). The host applied the three wording suggestions in one text-only commit after the review (`dd00cce`; cpplint and uncrustify clean on the two C++ files; no rebuild, comments only); the fourth (an optional node-level test) is not done. Asked whether to push and open the pull request; owner's answer: "Push and open the PR (Recommended)", saying `Closes #188`. Asked whether to open the unh_marine_autonomy issue for the stale interface comments; owner's answer: "Open it" (rolker/unh_marine_autonomy#443). Asked whether to post part 5's four items to #189; owner's answer: "Post to #189" (items 23 to 26).
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 09:02 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: merge
+**Decision**: merge
+
+Part 5, pull request #194. CI's Jazzy job passed on the pushed head `2fcdbad` (56 and 15 test programs; test_coverage_assessor and test_coverage_assessment_node passed): the first Jazzy compile of this part. No PR-mode review round was run; the host's text-only wording commit `dd00cce` had no review, and the owner was told so. Asked: "Merge it?" Owner's answer: "Merge now (Recommended)". This is the last part: the field branch's tip `ff47b98` is contained in `jazzy` after the merge.
