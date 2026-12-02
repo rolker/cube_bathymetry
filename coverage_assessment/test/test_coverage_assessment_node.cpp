@@ -2451,7 +2451,9 @@ TEST_F(NodeTest, TheGateClearsWhenTheSimClockIsSetBack)
   ASSERT_TRUE(h.spinUntil(
       [&]() {return h.node_->now().seconds() < 100.0;}, 10.0, [&]() {set_clock(10.0);}));
   // The gate itself first: it clears with its WARN, and the grid is not counted as
-  // one from before the reset.
+  // one from before the reset. The old timeline's grids still in flight are drained
+  // first, so none of them is counted after the read.
+  h.spinFor(0.3);
   const uint64_t ignored = h.node_->stats().grids_before_reset;
   ASSERT_TRUE(h.spinUntil(
       [&]() {return countLog("reads earlier than the reset") >= 1u;}, 10.0,
