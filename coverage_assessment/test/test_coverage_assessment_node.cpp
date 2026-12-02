@@ -2807,6 +2807,47 @@ TEST_F(NodeTest, ANegativeStampIsRejectedByTheConversionNotTheGate)
   EXPECT_EQ(h.node_->heldCellCount(), 0u);
 }
 
+// A grid stamped after the reset that then fails the conversion is not used, so it
+// neither clears the gate (a grid from before the reset that follows it is still
+// ignored) nor counts as the source's latest stamp (its stamp, an hour ahead, does not
+// make the next reset report the source as ahead of this node's clock).
+TEST_F(NodeTest, AFreshGridThatFailsTheConversionDoesNotClearTheGate)
+{
+  Harness::Options opt;
+  opt.sources = {"A"};
+  Harness h(opt);
+  h.publishCommonTf();
+  h.publishSourceFrame("a/map", 0.0, 0.0, 0.0);
+  ASSERT_EQ(h.node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(h.node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  const auto grid = makeGrid("a/map", {0, 0, 10, 4}, 1.0, flat(12.0f, 0.25f));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->heldCellCount() > 0;}, 20.0,
+      [&]() {h.publishGrid("A", stamped(grid, h.io_->now()));}));
+
+  const rclcpp::Time before_reset = h.io_->now() - rclcpp::Duration::from_seconds(1.0);
+  const auto [ok, message] = h.callReset();
+  ASSERT_TRUE(ok) << message;
+  auto broken = stamped(grid, h.io_->now() + rclcpp::Duration::from_seconds(3600.0));
+  broken.layers.push_back("no_data");  // more layers than data: the conversion fails
+  const uint64_t rejected = h.node_->stats().grids_rejected;
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_rejected >= rejected + 2u;}, 10.0,
+      [&]() {h.publishGrid("A", broken);}))
+    << "test setup: the grid must fail the conversion";
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_before_reset >= 1u;}, 10.0,
+      [&]() {h.publishGrid("A", stamped(grid, before_reset));}))
+    << "a fresh grid that failed the conversion cleared the gate";
+  h.spinFor(0.3);
+  EXPECT_EQ(h.node_->heldCellCount(), 0u);
+
+  const auto [ok2, message2] = h.callReset();
+  ASSERT_TRUE(ok2) << message2;
+  EXPECT_EQ(countLog("was stamped after this reset"), 0u)
+    << "the stamp of a grid that failed the conversion was taken as the source's latest";
+}
+
 // Past max_held_cells the node withholds, fail closed, "until reset". The reset
 // service is such a reset: the latch clears and assessments resume.
 TEST_F(NodeTest, ResetClearsTheHeldLimitAndAssessmentsResume)

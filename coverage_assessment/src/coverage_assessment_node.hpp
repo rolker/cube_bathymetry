@@ -280,7 +280,7 @@ private:
     /// when this node's reset ran (reliable, depth 10, 5 MB each under load), which
     /// the executor delivers after the service and which would otherwise fold the
     /// previous run's coverage straight back in. Cleared by the first grid of this
-    /// source stamped after it (one stamped exactly at it is an old one: an old
+    /// source stamped after it that converts (one stamped exactly at it is an old one: an old
     /// session's grid is stamped no later than the reset, and under use_sim_time a
     /// paused or coarse /clock can give it the very tick of the reset). One
     /// publisher's samples arrive in the order they were written, so nothing built
@@ -296,10 +296,11 @@ private:
     int64_t reset_gate_ns = 0;
     /// Grids ignored by the current gate, for the line logged when it clears.
     uint64_t ignored_by_gate = 0;
-    /// Stamp of the latest grid of this source with a non-zero one (ns), for the
-    /// reset's check that the source's stamps are not ahead of this node's clock. The
-    /// latest, not the newest: after the clock was set back, the old timeline's
-    /// stamps must not keep reading as "ahead".
+    /// Stamp of the latest grid of this source that converted and has a positive
+    /// stamp (ns), for the reset's check that the source's stamps are not ahead of
+    /// this node's clock. The latest, not the newest: after the clock was set back,
+    /// the old timeline's stamps must not keep reading as "ahead". A grid the gate
+    /// ignores or the conversion rejects is not used, and its stamp is not recorded.
     int64_t last_stamp_ns = 0;
     /// Last time each repeating warning was logged for this source: the throttle
     /// is per source, so one noisy source cannot hide another's warning.
@@ -795,6 +796,17 @@ private:
       areas_.count(msg.id) ? "; the earlier definition of that id is kept" : "");
   }
 
+  /// What the reset gate (ignoredByResetGate) found for a grid it let through: its
+  /// stamp, and whether the grid clears the gate once it has converted, with the
+  /// clock reading the clearing line reports.
+  struct GatePass
+  {
+    int64_t stamp_ns = 0;
+    bool clears = false;
+    bool set_back = false;
+    int64_t now_ns = 0;
+  };
+
   void onGrid(std::size_t index, const grid_map_msgs::msg::GridMap & msg)
   {
     if (index >= sources_.size()) {
@@ -804,7 +816,8 @@ private:
     ++stats_.grids_received;
     // Before the conversion: an ignored grid costs nothing more, so a backlog of
     // pre-reset grids drains at once.
-    if (ignoredByResetGate(source, msg)) {
+    GatePass gate_pass;
+    if (ignoredByResetGate(source, msg, &gate_pass)) {
       return;
     }
 
@@ -821,6 +834,15 @@ private:
           source.name.c_str(), source.topic.c_str(), e.what());
       }
       return;
+    }
+    // Only a grid that converted is used, so only its stamp is the source's latest
+    // and only it clears the gate: a malformed message can carry any stamp (one with
+    // a negative sec and a nanosec of a second or more computes as positive).
+    if (gate_pass.stamp_ns > 0) {
+      source.last_stamp_ns = gate_pass.stamp_ns;
+    }
+    if (gate_pass.clears) {
+      clearResetGateOnGrid(source, gate_pass);
     }
 
     const std::string frame = msg.header.frame_id;
@@ -880,13 +902,15 @@ private:
   /// judge a negative stamp (a malformed message): the stamp is computed here as
   /// onArea does, not through rclcpp::Time, which throws on it, so such a grid goes
   /// on to the conversion, which rejects it per source as before the gate existed.
-  bool ignoredByResetGate(SourceState & source, const grid_map_msgs::msg::GridMap & msg)
+  ///
+  /// Judges only: a grid it lets through clears the gate (`pass->clears`) and has its
+  /// stamp recorded (`pass->stamp_ns`) in onGrid, once the grid has converted.
+  bool ignoredByResetGate(
+    SourceState & source, const grid_map_msgs::msg::GridMap & msg, GatePass * pass)
   {
     const int64_t stamp_ns =
       static_cast<int64_t>(msg.header.stamp.sec) * 1000000000LL + msg.header.stamp.nanosec;
-    if (stamp_ns > 0) {
-      source.last_stamp_ns = stamp_ns;
-    }
+    pass->stamp_ns = stamp_ns;
     if (source.reset_gate_ns == 0 || stamp_ns <= 0) {
       return false;
     }
@@ -897,26 +921,10 @@ private:
     // One stamped after the clock is from the old timeline (a grid still queued when
     // the clock moved back) and is ignored like any grid from before the reset.
     const bool set_back = now_ns < source.reset_gate_ns;
-    if (set_back && stamp_ns <= now_ns) {
-      RCLCPP_WARN(get_logger(),
-        "Source '%s' (%s): the node clock (%.3f s) reads earlier than the reset (%.3f s) and this "
-        "grid is stamped (%.3f s) no later than the clock: the clock was set back (a simulation "
-        "restarted?), so the grid stamps cannot be compared with the reset any more and this "
-        "source's grids are used from here on, whatever their stamp. %lu grid(s) from before the "
-        "reset were ignored.", source.name.c_str(), source.topic.c_str(),
-        static_cast<double>(now_ns) * 1.0e-9,
-        static_cast<double>(source.reset_gate_ns) * 1.0e-9,
-        static_cast<double>(stamp_ns) * 1.0e-9,
-        static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
-      clearResetGate(source);
-      return false;
-    }
-    if (!set_back && stamp_ns > source.reset_gate_ns) {
-      RCLCPP_INFO(get_logger(),
-        "Source '%s' (%s): first grid from after the reset; %lu grid(s) from before the reset "
-        "ignored.", source.name.c_str(), source.topic.c_str(),
-        static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
-      clearResetGate(source);
+    if ((set_back && stamp_ns <= now_ns) || (!set_back && stamp_ns > source.reset_gate_ns)) {
+      pass->clears = true;
+      pass->set_back = set_back;
+      pass->now_ns = now_ns;
       return false;
     }
     ++stats_.grids_before_reset;
@@ -954,6 +962,30 @@ private:
       }
     }
     return true;
+  }
+
+  /// Clear the gate on a grid ignoredByResetGate let through as clearing it, once
+  /// that grid has converted, with the line that says why.
+  void clearResetGateOnGrid(SourceState & source, const GatePass & pass)
+  {
+    if (pass.set_back) {
+      RCLCPP_WARN(get_logger(),
+        "Source '%s' (%s): the node clock (%.3f s) reads earlier than the reset (%.3f s) and this "
+        "grid is stamped (%.3f s) no later than the clock: the clock was set back (a simulation "
+        "restarted?), so the grid stamps cannot be compared with the reset any more and this "
+        "source's grids are used from here on, whatever their stamp. %lu grid(s) from before the "
+        "reset were ignored.", source.name.c_str(), source.topic.c_str(),
+        static_cast<double>(pass.now_ns) * 1.0e-9,
+        static_cast<double>(source.reset_gate_ns) * 1.0e-9,
+        static_cast<double>(pass.stamp_ns) * 1.0e-9,
+        static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
+    } else {
+      RCLCPP_INFO(get_logger(),
+        "Source '%s' (%s): first grid from after the reset; %lu grid(s) from before the reset "
+        "ignored.", source.name.c_str(), source.topic.c_str(),
+        static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
+    }
+    clearResetGate(source);
   }
 
   static void clearResetGate(SourceState & source)
