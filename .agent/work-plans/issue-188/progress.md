@@ -1132,3 +1132,37 @@ Cross-model: gemini and codex both complete. Not adopted: gemini 4 (include orde
 
 ### Not done
 - Push, `pre-commit run --all-files`: not this phase.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-01 19:45 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+
+**Branch**: feature/issue-188 at `7e07a16`
+**Base**: origin/jazzy
+**Depth**: Standard (reason: whole-branch diff of about 1140 lines over 8 files in a scoring path, classified as in round 1; this round centred on the fix commits 97cc8b4..871dbca)
+**Must-fix**: 0 | **Suggestions**: 9
+**Round**: 2 | **Ship**: recommended — no must-fix findings; remaining suggestions can be applied or tracked
+
+Ran on Rolling: `colcon build --packages-select coverage_assessment --parallel-workers 4` (scratch build, install and log bases, removed after); `test_coverage_assessor` 30 of 30 pass; `ROS_DOMAIN_ID=87 test_coverage_assessment_node` 66 of 66 pass (one run); `ament_cpplint` and `ament_uncrustify` on both changed C++ files clean. Not run: any Jazzy build (CI is the check; no new API, plain int64 arithmetic, `rosgraph_msgs` test-only and declared).
+
+Decision table for `ignoredByResetGate` (gate G, node clock N, stamp S > 0; S <= 0 always passes unjudged, without clearing):
+- N > G (normal): S <= G ignored; S > G clears. An old grid is stamped no later than G, so none passes in the ordinary order (CUBE reset first, same clock). A fresh grid at exactly G is ignored until a sounding stamped after G changes the sheet; not for ever on a healthy system.
+- N == G (/clock paused across the reset): same as above. Every grid stamped T is ignored until the clock advances; a paused sim delivers no new soundings, so nothing fresh is lost.
+- N < G (set back): S <= N clears (new timeline); S > N ignored as old. A new-timeline grid stamped ahead of N is ignored, but this is bounded: the next grid stamped <= N clears, and at worst the gate clears by the normal rule once the new clock passes G. The CUBE stamps grids with an earlier sounding stamp and publishes after processing, so a persistent lead over the scorer's clock needs a scorer whose /clock lags by more than that latency; not a healthy system. No must-fix.
+- Wall time: sensor stamps slightly behind cost the first fresh grid or two (documented); ahead clears at once (documented limit).
+- `e0fa743`: `int64(sec) * 1000000000LL + uint32 nanosec` widens to int64 without overflow; a negative sec gives S <= 0 and the conversion rejects it (grid_map's `rclcpp::Time` throws, caught as `grids_rejected`), as before the field commit (test verified).
+
+Cross-model: gemini and codex both complete. Not adopted: codex 1 (an old grid stamped one tick ahead of the scorer's lagging /clock clears the gate: the settled "a future stamp clears the gate at once" limit; a margin would cost fresh data), gemini 3 (system clock step back: deferred to #189), gemini 4 (a second reset after a sim set back while old grids drain: old grids are then ahead of the clock, the same known limit, and the reset WARNs when it sees one). Gemini 1 and 2 downgraded from must-fix: a malformed stamp's grid is ignored or rejected either way, and the INFO-only logging is the deferred WARN topic. The review-gemini/codex prompt and findings files are left untracked in this folder.
+
+### Findings
+- [ ] (suggestion) `ignored` is read right after the set-clock-to-10 loop with no drain; a 999.5 grid published on the loop's last iteration can arrive later and be counted, failing both `EXPECT_EQ(grids_before_reset, ignored)` (small window). Add `h.spinFor(0.3)` before the read, as the new test does — `coverage_assessment/test/test_coverage_assessment_node.cpp:2455`
+- [ ] (suggestion) Comments still say "before" for the at-or-before rule or are now inexact: `grids_before_reset` doc (:97), "grids stamped before this are the old session's" (:1106), `last_stamp_ns` "a non-zero one" (now positive only, :299), "would be ignored until the clock is set back" (a source behind is freed only by a stamp after the reset, :939) — `coverage_assessment/src/coverage_assessment_node.hpp:97`
+- [ ] (suggestion) The tests match "reads earlier than the reset", which both the clearing WARN and the set-back ignore INFO contain; they pass only because the capture handler drops INFO. Match a phrase unique to the WARN (e.g. "cannot be compared with the reset") — `coverage_assessment/test/test_coverage_assessment_node.cpp:2523`
+- [ ] (suggestion) The gate clears and `last_stamp_ns` is recorded before conversion, so a grid that then fails conversion (including sec < 0 with nanosec >= 1e9, whose computed stamp is positive) can clear the gate or set a false "ahead" stamp. Clear and record only after the grid converts; keep the early drop of old stamps — `coverage_assessment/src/coverage_assessment_node.hpp:885`
+- [ ] (suggestion) After a set back, a new-timeline grid stamped ahead of the scorer's clock is ignored, bounded by the next grid stamped <= the clock or by the clock passing the old reset (could be long), with only a throttled INFO. A small tolerance (clear on S <= N + ~1 s, still far below old-timeline stamps after a real restart) would remove it; else say in the README how long it can last. The set-back ignore path, and an unchanged sheet under 60 s old, never escalate to WARN (with the #189 WARN item) — `coverage_assessment/src/coverage_assessment_node.hpp:899`
+- [ ] (suggestion) "a fresh grid stamped exactly at it is ignored, which costs one cycle": it costs until a sounding stamped after the reset changes the sheet; with /clock paused, every grid stamped at the reset tick is ignored until the clock moves. The README does not say this — `coverage_assessment/src/coverage_assessment_node.hpp:873`
+- [ ] (suggestion) The latch test resends only `second` and `third` after the reset, which fit the two-block budget, so it shows the stale grids dropped but not a stale backlog able to latch again. Resend all three — `coverage_assessment/test/test_coverage_assessment_node.cpp:2879`
+- [ ] (suggestion) plan.md still describes `>=` and clearing on any grid after a set back; update it to the implemented rules — `.agent/work-plans/issue-188/plan.md`
+- [ ] (suggestion) `sheetStampNs` is documented as "steady-clock ns" but carries the soundings header stamp, which the gate relies on being on the scorer's clock; correct it and point at the gate (outside this diff) — `cube_bathymetry/src/cube_bathymetry_node.hpp:1594`
