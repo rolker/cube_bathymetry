@@ -255,7 +255,9 @@ public:
   void SetUp() override
   {
     helper_ = std::make_shared<rclcpp::Node>("grid_window_helper_" + std::to_string(counter()++));
-    broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(helper_);
+    // By reference: Rolling's broadcaster takes the node's interfaces, which a
+    // shared_ptr does not convert to; Jazzy's accepts a node reference as well.
+    broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(*helper_);
     grid_sub_ = helper_->create_subscription<grid_map_msgs::msg::GridMap>(
       "/grid", rclcpp::QoS(10).reliable(),
       [this](grid_map_msgs::msg::GridMap::ConstSharedPtr msg) {grids_.push_back(msg);});
