@@ -136,7 +136,11 @@ that until the first grid of that source stamped after it, which clears the gate
 stamped exactly at the reset counts as an old one: under `use_sim_time` a paused or coarse
 `/clock` can give the CUBE's last old grid the very tick of the reset): one publisher's
 grids arrive in the order they were written, so nothing built before the reset
-can follow it, and from there stamps are not looked at again (as before any reset). The
+can follow it, and from there stamps are not looked at again (as before any reset). That
+assumes one writer per grid topic: reliable delivery is ordered per writer, not per topic,
+so a CUBE process restarted while its old writer still had grids in flight (old and new
+writers overlapping on the topic) could deliver a fresh grid before an old one, and the
+old one would then be folded in. The
 CUBE stamps its grid with the header stamp of the latest soundings message that changed its
 sheet; that message arrived before the CUBE's reset, so a grid of the old session is older
 than this node's reset **provided the CUBE was reset first** (the order the demo and

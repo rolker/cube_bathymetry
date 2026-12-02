@@ -285,7 +285,9 @@ private:
     /// paused or coarse /clock can give it the very tick of the reset). One
     /// publisher's samples arrive in the order they were written, so nothing built
     /// before the reset can follow that grid, and from there every grid is judged as
-    /// before the reset. Also cleared, while the node clock reads earlier than the gate
+    /// before the reset. That assumes one writer per grid topic: reliable delivery is
+    /// ordered per writer, so a restarted CUBE whose old writer still had grids in
+    /// flight could deliver a fresh grid before an old one (see the README). Also cleared, while the node clock reads earlier than the gate
     /// (it was set back, a simulation restarted: no stamp on the new timeline can be
     /// compared with it), by a grid stamped no later than that clock (one stamped
     /// after it is from the old timeline and stays ignored), and by a configure,
