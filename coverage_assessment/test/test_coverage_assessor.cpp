@@ -572,6 +572,60 @@ TEST(CoverageAssessor, UniqueAndPerSourceCountDriedCells)
   expectInvariants(a);
 }
 
+TEST(CoverageAssessor, MixedDriedAndSubmergedCellsKeepTheInvariantsAtEveryTide)
+{
+  // a = 0.5, b = 0.1. A: elevation +1 over columns 0 to 5 (dried at surface 0),
+  // uncertainty 0.3 in columns 0 and 1, 0.55 in 2 to 5. B: elevation -10 over
+  // columns 4 to 9 except 8 and 9 (submerged), uncertainty 0.6. Columns 8 and 9
+  // have nothing. At surface 0: columns 0-1 dried and meet (0.3 <= a); 2-3 dried
+  // and fail (0.55 > a); 4-5 both, A wins with the smaller uncertainty and fails
+  // at depth 0 although B alone meets (allowed(10) = 1.118); 6-7 B only, meet.
+  const auto a_src = makeSource(
+    [](int i, int, float * e, float * u) {
+      if (i <= 5) {
+        *e = 1.0f;
+        *u = i <= 1 ? 0.3f : 0.55f;
+      }
+    });
+  const auto b_src = makeSource(
+    [](int i, int, float * e, float * u) {
+      if (i >= 4 && i <= 7) {
+        *e = -10.0f;
+        *u = 0.6f;
+      }
+    });
+  const RegisteredArea area = makeArea(square10(), standard(0.5, 0.1));
+  const AreaAssessment z = assess(area, {&a_src, &b_src}, 0.0);
+  EXPECT_EQ(z.area_total, 100.0);
+  EXPECT_EQ(z.area_covered, 80.0);
+  EXPECT_EQ(z.area_meeting_standard, 40.0);  // columns 0, 1, 6, 7
+  EXPECT_EQ(z.sources[0].area_covered, 60.0);
+  EXPECT_EQ(z.sources[0].area_meeting_standard, 20.0);
+  EXPECT_EQ(z.sources[0].area_unique, 40.0);
+  EXPECT_EQ(z.sources[1].area_covered, 40.0);
+  EXPECT_EQ(z.sources[1].area_meeting_standard, 40.0);
+  EXPECT_EQ(z.sources[1].area_unique, 20.0);
+  EXPECT_EQ(z.cells_above_surface, 0u);  // A's depth -1 is within the margin
+  EXPECT_EQ(z.verdict[3 * 10 + 0], kMeetsStandard);
+  EXPECT_EQ(z.verdict[3 * 10 + 2], kBelowStandard);
+  EXPECT_EQ(z.verdict[3 * 10 + 4], kBelowStandard);
+  EXPECT_EQ(z.verdict[3 * 10 + 6], kMeetsStandard);
+  EXPECT_EQ(z.verdict[3 * 10 + 8], kNotCovered);
+  expectInvariants(z);
+
+  // From well below A to well above both: the covered areas never move, and the
+  // message invariants hold at every surface.
+  for (const double h : {-20.0, -3.0, -1.0, 0.0, 0.5, 1.0, 3.0, 20.0}) {
+    const AreaAssessment r = assess(area, {&a_src, &b_src}, h);
+    EXPECT_EQ(r.area_covered, 80.0) << "surface " << h;
+    EXPECT_EQ(r.sources[0].area_covered, 60.0) << "surface " << h;
+    EXPECT_EQ(r.sources[1].area_covered, 40.0) << "surface " << h;
+    EXPECT_EQ(r.sources[0].area_unique, 40.0) << "surface " << h;
+    EXPECT_EQ(r.sources[1].area_unique, 20.0) << "surface " << h;
+    expectInvariants(r);
+  }
+}
+
 TEST(CoverageAssessor, NoSourcesAndEmptySourcesScoreZero)
 {
   const RegisteredArea area = makeArea(square10(), standard(0.5, 0.0));
