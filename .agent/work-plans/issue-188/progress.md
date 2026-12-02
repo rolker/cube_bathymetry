@@ -1201,3 +1201,13 @@ Small fix pass on part 4 (owner: no review round follows; CI is the further chec
 
 ### Verification
 Rolling only (Jazzy cannot be built here; CI's Jazzy job is the Jazzy check). `colcon build --packages-select coverage_assessment --parallel-workers 4` with build, install and log bases in the scratchpad (removed after): `Summary: 1 package finished [38.3s]`. `test_coverage_assessor`: `[  PASSED  ] 30 tests.` `ROS_DOMAIN_ID=87 test_coverage_assessment_node`, 10 runs in a row: `[  PASSED  ] 67 tests.` each run (66 before + 1 new). `ament_uncrustify` and `ament_cpplint` on `coverage_assessment_node.hpp`, `test_coverage_assessment_node.cpp`, `cube_bathymetry_node.hpp`: `No problems found` each.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 23:03 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: publish
+
+Part 4. The small fix pass the owner chose at the previous checkpoint is done (last fix commit `04dd203`; one code change, `5957f7f`: the gate is cleared and the stamp recorded only after the grid converts). Per that answer the branch is pushed and the pull request opened with CI as the check and no further review round.
