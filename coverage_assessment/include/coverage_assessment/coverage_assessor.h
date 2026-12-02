@@ -84,8 +84,10 @@ namespace coverage_assessment
 /// `sources` is the order of AreaAssessment::sources). Every accumulator must
 /// use the area's lattice (equal cell size).
 ///
-/// Rules, exactly those of marine_interfaces/CoverageAssessment and
-/// CoverageContribution:
+/// Rules, those of marine_interfaces/CoverageAssessment and
+/// CoverageContribution except the coverage rule: the message comments still
+/// say a source covers only at a finite depth >= 0 and only such sources
+/// compete (decided otherwise 2026-10-23, pending a change to those comments):
 ///  - depth = h_surface - elevation, metres, positive down;
 ///  - a source COVERS a cell when its elevation there is finite, whatever the
 ///    sign of the depth: a cell above the current surface (drying at low tide)
