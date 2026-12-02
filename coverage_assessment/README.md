@@ -337,7 +337,9 @@ edge is in, on an upper or right edge is out. So a `w` metre rectangle holds exa
 cells. `area_total` is the cell count times `cell_size^2`: the rasterised polygon, not
 its geodetic area. A polygon smaller than a cell is valid and has `area_total` 0.
 
-The judging rules are those of the message comments:
+The judging rules are those of the message comments, except the first three below,
+which state the drying rule (the messages still state the rule it replaced; see *The
+drying rule* below):
 
 - a source **covers** a cell when it has a finite elevation there, whatever the sign
   of the depth against the current surface: seafloor that dries at low tide is surveyed
@@ -367,8 +369,58 @@ The judging rules are those of the message comments:
 
 Output fields are `area_total`, `area_covered`, `area_meeting_standard` and the
 per-source `area_covered`, `area_meeting_standard`, `area_unique`, all in m^2. The
-invariants `meeting <= covered <= total` and `unique <= covered` hold. `sources` keeps
-the order of `grid_topics` in every message. `SurveyArea.priority` is not used.
+invariants `meeting <= covered <= total` and `unique <= covered` hold, every source's
+`area_covered` is at most the assessment's, and so is the sum of `area_unique`; a single
+source's `area_meeting_standard` can exceed the assessment's (the union takes the verdict
+from the smallest uncertainty). `sources` keeps the order of `grid_topics` in every
+message. `SurveyArea.priority` is not used.
+
+### The drying rule
+
+Decided by the project lead on 2026-10-23 (field commit `fef36ef`), imported under
+[#188](https://github.com/rolker/cube_bathymetry/issues/188). With `depth =
+h_surface - elevation`:
+
+- **old rule**: a source covered a cell only when its depth there was finite and >= 0;
+  only such sources competed for the standard, and the standard was judged at that
+  (non-negative) depth. A cell above the water surface was not covered and not judged.
+- **new rule**: a source covers a cell when it has a finite elevation there, whatever the
+  tide; only sources with a finite elevation and a finite uncertainty >= 0 compete; the
+  standard is judged at `max(depth, 0)`, so a cell above the instantaneous water surface
+  gets the allowance at depth 0, `a`; a tie between equal uncertainties goes to the
+  shallower judged depth. The clamp is applied before the tie-break and before the
+  standard test, for the union and per source alike. There is no parameter for the old
+  rule.
+
+What an operator should know:
+
+- `area_covered`, each source's `area_covered` and `area_unique` no longer fall at low
+  water: they no longer depend on the water surface at all. The demo's automatic reset,
+  which fires on `area_covered / area_total` reaching the `demo_auto_reset` node's
+  `coverage_threshold` parameter (launch argument `auto_reset_coverage_threshold`,
+  `marine_simulation` in unh_marine_simulation), therefore no longer moves with the tide.
+- A per-source `area_meeting_standard` can only rise: a cell it did not judge before is
+  now judged. The assessment's `area_meeting_standard` can **fall**, in one case: a cell
+  with a dried source and a submerged one where the dried source has the smaller
+  uncertainty. It supplies the verdict, judged at `a`, and fails where the submerged
+  source met `allowed(its depth)`; under the old rule the dried source did not compete.
+  So that figure can still drop as the tide falls (test
+  `ADriedWinnerCanLowerTheUnionMeetingArea`).
+- A wrong tide, datum or sign no longer shows as a drop in `area_covered`. It shows only
+  in `area_meeting_standard` (cells judged at the wrong depth, dried cells at `a`) and in
+  the above-surface WARN and count below, which see only cells more than 1 m above the
+  surface. A surface off by less than that shows in the standard alone.
+- A missing or stale surface still stops the pass: `assessArea` refuses a non-finite
+  surface, and the node skips the pass, keeping the last assessment published, when the
+  tide transform cannot be looked up, is not finite, or is older than
+  `water_surface_max_age` (*Water surface*, above). A static tide transform has no age,
+  so a wrong static surface is not caught by that check.
+- The `marine_interfaces` message comments (`CoverageAssessment.msg`,
+  `CoverageContribution.msg`) and `docs/interfaces.md` in unh_marine_autonomy still state
+  the old rule, which came from
+  [unh_marine_autonomy#406](https://github.com/rolker/unh_marine_autonomy/issues/406),
+  until they are updated there. Until then this node departs from the stated interface
+  on this rule only.
 
 ### Negative depths are never hidden
 
@@ -378,8 +430,9 @@ and logs a throttled WARN with the count and the surface height used, so a wrong
 datum or stale tide cannot pose as a plausible verdict. The count is in the status line.
 Drying ground at low water raises the count too, so read it against the tide: a count
 that stays well above zero at high water, or that covers most of an area, points at the
-sign, datum or tide. Since such cells now count as covered, this WARN is the only signal
-of those faults left; before 2026-10-23 they also showed as missing coverage.
+sign, datum or tide. Since such cells now count as covered, this WARN and
+`area_meeting_standard` are the only signals of those faults left; before 2026-10-23
+they also showed as missing coverage.
 
 ### When it assesses
 
