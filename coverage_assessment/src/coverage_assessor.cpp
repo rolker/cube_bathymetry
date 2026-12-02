@@ -21,6 +21,7 @@
 
 #include "coverage_assessment/coverage_assessor.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -78,12 +79,14 @@ AreaAssessment assessArea(
       double win_depth = std::numeric_limits<double>::infinity();
       for (std::size_t s = 0; s < n; ++s) {
         const HeldCell c = sources[s]->get(i, j);
-        const double depth = h_surface - static_cast<double>(c.elevation);
-        if (std::isfinite(depth) && depth < -kNegativeDepthMargin) {
-          above_surface = true;
+        if (!std::isfinite(c.elevation)) {
+          continue;  // no measurement: does not cover
         }
-        if (!(std::isfinite(depth) && depth >= 0.0)) {
-          continue;  // does not cover
+        // Any measured seabed covers, whatever the tide: a cell surveyed at high
+        // water stays covered when it dries.
+        const double depth = h_surface - static_cast<double>(c.elevation);
+        if (depth < -kNegativeDepthMargin) {
+          above_surface = true;
         }
         ++covering;
         only = s;
@@ -92,13 +95,17 @@ AreaAssessment assessArea(
         if (!(std::isfinite(u) && u >= 0.0)) {
           continue;  // covers, does not compete
         }
-        if (standard_set && standard.meets(u, depth)) {
+        // A dried cell is judged at depth 0, where the allowance is a, the
+        // smallest it can be (S-44 3.2.2: a drying zone may not exceed the
+        // limits of the submerged area).
+        const double judged = std::max(depth, 0.0);
+        if (standard_set && standard.meets(u, judged)) {
           ++src_meeting[s];
         }
-        if (!have_winner || u < win_u || (u == win_u && depth < win_depth)) {
+        if (!have_winner || u < win_u || (u == win_u && judged < win_depth)) {
           have_winner = true;
           win_u = u;
-          win_depth = depth;
+          win_depth = judged;
         }
       }
       if (above_surface) {

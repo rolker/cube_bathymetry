@@ -25,17 +25,21 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <cstdint>
 #include <ctime>
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -53,10 +57,12 @@
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "cube_bathymetry/build_fingerprint.h"
+#include "cube_bathymetry/coalescing_worker.h"
 #include "cube_bathymetry/coverage_refresh.h"
 #include "cube_bathymetry/gain_declaration.h"
 #include "cube_bathymetry/geo_map_sheet.h"
 #include "cube_bathymetry/grid_projection.h"
+#include "cube_bathymetry/ingest_stats.h"
 #include "geometry_msgs/msg/point_stamped.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
@@ -98,6 +104,13 @@ public:
   explicit CubeBathymetry(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
   :rclcpp_lifecycle::LifecycleNode("cube_bathymetry", options)
   {
+  }
+
+  /// The publish worker runs code of this object (the job runner, the phase
+  /// timings): end it before any member it uses is destroyed.
+  ~CubeBathymetry() override
+  {
+    publish_worker_.reset();
   }
 
   /// The current sheet. For diagnostics and tests; the node owns and replaces it
@@ -407,10 +420,35 @@ public:
     //    on `grid` (the bounded collision-avoidance view that replaces the old
     //    whole-survey publish).
     //  - base_link_frame: vessel frame used to center the CA window.
+    //  - window_frame: when set, the window is centred on THIS frame instead of
+    //    base_link_frame (same lookup earth <- frame, same fallbacks). A static
+    //    frame gives a fixed window: one node fusing several vessels' soundings
+    //    (the four-boat demo) publishes the whole area from a frame at its
+    //    centre with the radius covering it, instead of following one hull.
+    //    Empty (default) keeps the vessel-centred behaviour.
+    //  - grid_publish_interval: least time between two `grid` publishes, in
+    //    seconds of message stamp. The publish is driven by the soundings
+    //    stream: the first cloud folded in once the interval has elapsed is
+    //    the one that publishes, so a cloud is visible on `grid` at most one
+    //    interval plus one ping period after it arrives. Was a 5.0 s constant.
     max_resident_tiles_ =
       static_cast<std::size_t>(declareOnce<int64_t>("max_resident_tiles", 64));
     ca_window_radius_m_ = declareOnce<double>("ca_window_radius_m", 200.0);
     base_link_frame_ = declareOnce<std::string>("base_link_frame", "base_link");
+    window_frame_ = declareOnce<std::string>("window_frame", "");
+    grid_publish_interval_s_ = declareOnce<double>("grid_publish_interval", 5.0);
+    grid_publish_interval_s_ = usableIntervalOrDefault(
+      "grid_publish_interval", grid_publish_interval_s_, 5.0);
+    // Say where the window is centred: a window_frame set by mistake in a vessel
+    // launch would otherwise hold the collision-avoidance window still while the
+    // hull leaves it, without a word.
+    RCLCPP_INFO(get_logger(),
+      "grid window: %.0f m around %s (%s), published at most every %g s",
+      ca_window_radius_m_, windowCentreFrame().c_str(),
+      window_frame_.empty() ?
+      "base_link_frame: follows the vessel" :
+      "window_frame: does NOT follow the vessel; a static frame holds it fixed",
+      grid_publish_interval_s_);
 
     // (The coherence WARN against the CA window runs once the sheet is built.)
 
@@ -532,6 +570,33 @@ public:
     // coverage view (unh_marine_autonomy#86/#250); no in-tree consumer yet.
     tiles_publisher_ = create_publisher<grid_map_msgs::msg::GridMap>(
       "~/tiles", rclcpp::QoS(10).best_effort());
+
+    // Grid publish worker. A publish cycle snapshots the window's tiles (CUBE's
+    // extraction, which flushes the median queues and so must stay on the thread
+    // that owns the sheet), then projects every finite cell into the map frame,
+    // fills the GridMap, converts, serialises and sends it (5.4 MB for the
+    // four-boat demo's fused window). With publish_thread everything after the
+    // snapshot runs on a thread of its own, so the soundings thread is held for
+    // the snapshot and the quantized coverage push only. Every ROS callback stays in
+    // the one default group on the SingleThreadedExecutor: the worker is not a
+    // callback group, touches no sheet, tracker or catalog state, and owns
+    // everything it reads. false runs the same job inline, on the executor, as
+    // before. Read at configure; read_only.
+    rcl_interfaces::msg::ParameterDescriptor thread_desc;
+    thread_desc.description =
+      "Build and send the grid and ~/tiles GridMaps on a worker thread, from "
+      "snapshots taken on the soundings thread, instead of inline. Default true. "
+      "false is the single-threaded behaviour (same messages). Read at "
+      "configure; read_only.";
+    thread_desc.read_only = true;
+    publish_thread_ = declareOnce<bool>("publish_thread", true, thread_desc);
+    // A configure retried after a failure arrives here with the old worker.
+    publish_worker_.reset();
+    if (publish_thread_) {
+      publish_worker_ = std::make_unique<cube::CoalescingWorker<GridPublishJob>>(
+        [this](GridPublishJob & job) {runGridPublishJob(job);},
+        &CubeBathymetry::mergeGridPublishJobs);
+    }
 
     // Quantized display-tile transport (#78, ADR-0008): the boat->operator/CAMP
     // live coverage view. `~/coverage_tiles` is the live PUSH of changed tiles
@@ -698,9 +763,41 @@ public:
       "~/coverage_requests", rclcpp::QoS(10).reliable(),
       std::bind(&CubeBathymetry::tileRequestCallback, this, std::placeholders::_1));
 
+    // Soundings queue depth. The subscription stays BEST_EFFORT (SensorDataQoS):
+    // detections_to_pointcloud publishes best effort, and a RELIABLE reader
+    // does not match a best-effort writer at all, so "reliable" would mean no
+    // soundings rather than no drops. Best effort also never makes a sonar
+    // driver block or retransmit over a radio link. What a deeper queue buys is
+    // room for the clouds that arrive while this node's single executor thread
+    // is busy (a grid publish, an eviction save, a reset): SensorDataQoS keeps
+    // 5, which is 0.1-0.25 s of a 20-50 Hz sonar and 0.14 s of the four-boat
+    // demo's ~35 clouds/s, so any longer stall overwrote clouds silently. The
+    // default of 100 is 2-5 s of one 20-50 Hz sonar: it covers a multi-second
+    // stall for a few MB of RAM even at 1024 beams per cloud. A deeper queue does
+    // not add latency while the node keeps up; under a sustained overload it
+    // bounds how stale the cloud being folded in can be (depth / rate).
+    rcl_interfaces::msg::ParameterDescriptor queue_desc;
+    queue_desc.description =
+      "Depth of the best-effort soundings subscription queue (KEEP_LAST). "
+      "Clouds arriving while the executor is busy wait here; beyond the depth "
+      "the oldest is overwritten silently. Default 100 (2-5 s of a 20-50 Hz "
+      "sonar). Read at configure; read_only.";
+    queue_desc.read_only = true;
+    const std::int64_t queue_raw =
+      declareOnce<int64_t>("soundings_queue_depth", kDefaultSoundingsQueueDepth, queue_desc);
+    soundings_queue_depth_ = usableQueueDepthOrDefault(queue_raw);
+    // The callback takes the rmw message info too: the receipt time and the
+    // publisher's sequence number are what the drop/lag report is built from.
     ping_subscription_ = create_subscription<sensor_msgs::msg::PointCloud2>("soundings",
-      rclcpp::SensorDataQoS(),
-      std::bind(&CubeBathymetry::pingCallback, this, std::placeholders::_1));
+      rclcpp::SensorDataQoS().keep_last(soundings_queue_depth_),
+        [this](sensor_msgs::msg::PointCloud2::UniquePtr msg, const rclcpp::MessageInfo & info) {
+          soundingsCallback(msg, info);
+      });
+
+    // Drop/lag report cadence (wall seconds). Validated like the other timer
+    // intervals; the report itself is described at logIngestReport.
+    ingest_report_interval_s_ = usableIntervalOrDefault(
+      "ingest_report_interval", declareOnce<double>("ingest_report_interval", 30.0), 30.0);
 
     // SonarInfo curve delivery (#102): the driver declares the sensor's
     // angular-response calibration on a latched sibling topic (relative --
@@ -770,7 +867,7 @@ public:
     if (!draft_dir_.empty() && !save_timer_) {
       save_timer_ = create_wall_timer(
         std::chrono::duration<double>(save_interval_s_),
-        std::bind(&CubeBathymetry::saveDirtyTiles, this));
+        timedCallback("save", &CubeBathymetry::saveDirtyTiles));
       RCLCPP_INFO(get_logger(),
         "Draft-tile save timer started (interval=%.1fs)", save_interval_s_);
     }
@@ -778,7 +875,7 @@ public:
     if (!catalog_timer_) {
       catalog_timer_ = create_wall_timer(
         std::chrono::duration<double>(catalog_interval_s_),
-        std::bind(&CubeBathymetry::publishCatalog, this));
+        timedCallback("catalog", &CubeBathymetry::publishCatalog));
     }
     // Whole-tile refresh drain (#112). Independent of the ping path on purpose
     // -- see drainRefreshQueue. The tick is the same 5 s as the coverage
@@ -798,14 +895,29 @@ public:
       refresh_timer_ = rclcpp::create_timer(
         this, get_clock(),
         rclcpp::Duration::from_seconds(kRefreshDrainIntervalSeconds),
-        std::bind(&CubeBathymetry::drainRefreshQueue, this));
+        timedCallback("refresh_drain", &CubeBathymetry::drainRefreshQueue));
+    }
+    // Soundings drop/lag report. A new window starts here: the cursors of an
+    // earlier activation would count the inactive time as a gap, and messages
+    // taken (and discarded) while inactive as missing. The take() after clear()
+    // starts the first window now, not at the first cloud (which would make a
+    // window of milliseconds when that cloud comes just before the first
+    // tick); what it returns is empty after clear() and is discarded.
+    ingest_stats_.clear();
+    ingest_stats_.take(steadyNowNs());
+    phase_timings_.takeDurations();
+    phase_timings_.takeCounters();
+    if (!ingest_report_timer_) {
+      ingest_report_timer_ = create_wall_timer(
+        std::chrono::duration<double>(ingest_report_interval_s_),
+        std::bind(&CubeBathymetry::logIngestReport, this));
     }
     // Disk-serve drain (#106): trickle from-disk catch-up of requested
     // evicted tiles. Only meaningful with a draft store to serve from.
     if (!draft_dir_.empty() && !disk_serve_timer_) {
       disk_serve_timer_ = create_wall_timer(
         std::chrono::duration<double>(disk_serve_interval_s_),
-        std::bind(&CubeBathymetry::drainDiskServeQueue, this));
+        timedCallback("disk_serve", &CubeBathymetry::drainDiskServeQueue));
     }
     return LifecycleNode::on_activate(state);
   }
@@ -813,6 +925,15 @@ public:
   rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn
   on_deactivate(const rclcpp_lifecycle::State & state)
   {
+    // No grid may go out once the node is deactivated, and the worker must be
+    // idle before the base class deactivates the publishers it uses. Drained,
+    // not quiesced: the waiting job carries ~/tiles tiles whose publish-dirty
+    // flag publishDirtyTiles has already cleared, so dropping it would lose
+    // their latest state until they change again. The publishers are still
+    // active here, and this (executor) thread is the only one that submits.
+    if (publish_worker_) {
+      publish_worker_->drain();
+    }
     // Stop disk writes while deactivated. Flush first so accumulation since the
     // last periodic save is not stranded across the deactivate.
     saveDirtyTiles();
@@ -831,6 +952,10 @@ public:
     if (refresh_timer_) {
       refresh_timer_->cancel();
       refresh_timer_.reset();
+    }
+    if (ingest_report_timer_) {
+      ingest_report_timer_->cancel();
+      ingest_report_timer_.reset();
     }
     // Pending catch-up work is dropped with the timer: requests are only
     // accepted while ACTIVE, and a consumer re-requests via the catalog
@@ -886,6 +1011,19 @@ public:
     flushForStop();
     releaseConfiguredEntities();
     return LifecycleNode::on_shutdown(state);
+  }
+
+  /// End the grid publish worker (publish_thread), for a stop with no lifecycle
+  /// transition: spinUntilStopped() after the executor has returned. Drops a
+  /// waiting job, waits for a running one and joins the thread, so no job runs
+  /// on after the process has begun to stop. A job that was already running
+  /// when SIGINT/SIGTERM shut the context down may still send on it; rclcpp
+  /// ignores a publish on a shut-down context. Any later cycle (none, once the
+  /// executor has stopped) would run inline; the next configure starts a new
+  /// worker.
+  void stopPublishWorker()
+  {
+    publish_worker_.reset();
   }
 
   /// Write every tile accumulated since the last periodic save, for a stop that
@@ -973,6 +1111,25 @@ private:
     gain_declaration_ = cube::GainDeclaration();
   }
 
+  /// Soundings queue depth: default and the accepted range. The cap keeps a typo
+  /// (an extra zero or two) from reserving an unbounded history in the middleware.
+  static constexpr std::int64_t kDefaultSoundingsQueueDepth = 100;
+  static constexpr std::int64_t kMaxSoundingsQueueDepth = 10000;
+
+  /// @p value when it is a usable queue depth (1 to kMaxSoundingsQueueDepth);
+  /// otherwise warn and return the default. The parameter is read_only, so it
+  /// keeps showing the value as given; the WARN names the depth in use.
+  std::size_t usableQueueDepthOrDefault(std::int64_t value)
+  {
+    if (value >= 1 && value <= kMaxSoundingsQueueDepth) {
+      return static_cast<std::size_t>(value);
+    }
+    RCLCPP_WARN(get_logger(),
+      "soundings_queue_depth=%" PRId64 " is not in [1, %" PRId64 "]; using default %" PRId64,
+      value, kMaxSoundingsQueueDepth, kDefaultSoundingsQueueDepth);
+    return static_cast<std::size_t>(kDefaultSoundingsQueueDepth);
+  }
+
   /// Release everything on_configure and on_activate created, so nothing of the
   /// old configuration can run afterwards. Shared by on_cleanup (after its final
   /// flush has succeeded) and on_shutdown (which cannot refuse). Safe to call
@@ -998,6 +1155,10 @@ private:
     if (refresh_timer_) {
       refresh_timer_->cancel();
       refresh_timer_.reset();
+    }
+    if (ingest_report_timer_) {
+      ingest_report_timer_->cancel();
+      ingest_report_timer_.reset();
     }
     disk_serve_queue_.clear();
     disk_serve_queued_.clear();
@@ -1029,6 +1190,8 @@ private:
     // already; resetting them removes the dependence on that gate.
     ping_subscription_.reset();
     tile_request_subscription_.reset();
+    // The worker publishes on grid_publisher_ and tiles_publisher_: end it first.
+    publish_worker_.reset();
     grid_publisher_.reset();
     tiles_publisher_.reset();
     sonar_tile_publisher_.reset();
@@ -1086,6 +1249,11 @@ private:
   double capture_spacing_scale_ = 0.71;
   int grid_cell_count_ = 25;
   rclcpp::Time last_grid_publish_time_;
+  // Soundings clouds pingCallback dropped because their stamp is before the oldest
+  // pose sample held for some transform in their chain (lookupForPing): pruned
+  // from the tf buffer's history, or never received (start-up). Counted over the
+  // node's life; the throttled WARN carries the running total.
+  std::uint64_t pings_dropped_older_than_tf_history_ = 0;
 
   // Last good map<-earth transform, cached so a publish-time TF miss reuses the
   // last alignment rather than starving the collision-avoidance grid (#21).
@@ -1095,6 +1263,17 @@ private:
   // Incremental per-tile coverage stream (~/tiles, #70).
   rclcpp_lifecycle::LifecyclePublisher<grid_map_msgs::msg::GridMap>::SharedPtr tiles_publisher_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr ping_subscription_;
+  // Depth the soundings subscription was created with (soundings_queue_depth).
+  std::size_t soundings_queue_depth_ = kDefaultSoundingsQueueDepth;
+  // Soundings drop/lag accounting (executor thread only) and the publish-side
+  // phase timings (thread-safe), reported by logIngestReport.
+  cube::IngestStats ingest_stats_;
+  cube::PhaseTimings phase_timings_;
+  /// The phases timedCallback records: periodic timers that also run on an
+  /// idle node, so on their own they do not make an ingest report line.
+  std::set<std::string> timer_phases_;
+  rclcpp::TimerBase::SharedPtr ingest_report_timer_;
+  double ingest_report_interval_s_ = 30.0;
 
   // SonarInfo curve delivery state (#102). All touched only from the node's
   // single-threaded executor (configure + subscription callbacks).
@@ -1349,6 +1528,8 @@ private:
   std::size_t max_resident_tiles_ = 64;
   double ca_window_radius_m_ = 200.0;
   std::string base_link_frame_ = "base_link";
+  std::string window_frame_;                 // empty: the window follows base_link_frame_
+  double grid_publish_interval_s_ = 5.0;     // least seconds between `grid` publishes
 
   // Last known vessel position, cached so a brief vessel-TF gap keeps the CA
   // window bounded (reuse the last fix) instead of falling back to the full set.
@@ -1410,20 +1591,244 @@ private:
     return true;
   }
 
-  // Stamp the grid with the sheet's last-update time (steady-clock ns), matching
-  // the pre-#70 publish.
-  void stampGrid(grid_map::GridMap & map)
+  // The grid stamp: the sheet's last-update time, matching the pre-#70 publish. That
+  // is the header stamp (ns) of the latest soundings message that changed the sheet
+  // (pingCallback, GeoMapSheet::addSoundings), carried in a steady_clock time_point
+  // but not read from the steady clock: it is on the soundings' clock. The
+  // coverage_assessment reset gate relies on that (a grid of the session before the
+  // CUBE's reset is stamped no later than the scorer's reset, on the same clock).
+  std::int64_t sheetStampNs() const
   {
     auto epoch = std::chrono::time_point<std::chrono::steady_clock>{};
-    map.setTimestamp(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        (geo_map_sheet_->lastUpdateTime() - epoch)).count());
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      geo_map_sheet_->lastUpdateTime() - epoch).count();
   }
+
+  /// One publish cycle's GridMap work: what to put on `grid` and `~/tiles`,
+  /// as snapshots. Owns everything the runner reads, so it can run on the
+  /// publish worker while the soundings thread goes on changing the sheet.
+  struct GridPublishJob
+  {
+    struct Tile
+    {
+      std::shared_ptr<const cube::TileValuesSnapshot> snapshot;
+      Eigen::Isometry3d map_from_earth = Eigen::Isometry3d::Identity();
+      std::int64_t stamp_ns = 0;
+    };
+    // `grid`: the window's tiles, when there is a window to publish.
+    bool has_ca = false;
+    std::vector<std::shared_ptr<const cube::TileValuesSnapshot>> ca_tiles;
+    Eigen::Isometry3d ca_map_from_earth = Eigen::Isometry3d::Identity();
+    std::int64_t ca_stamp_ns = 0;
+    std::size_t ca_resident_tiles = 0;   // for the INFO line
+    double ca_radius_m = 0.0;
+    // `~/tiles`: one GridMap per changed tile.
+    std::map<gggs::GridIndex, Tile> tiles;
+    std::string map_frame;
+    double cell_size = 1.0;
+    rclcpp_lifecycle::LifecyclePublisher<grid_map_msgs::msg::GridMap>::SharedPtr grid_publisher;
+    rclcpp_lifecycle::LifecyclePublisher<grid_map_msgs::msg::GridMap>::SharedPtr tiles_publisher;
+    rclcpp::Logger logger = rclcpp::get_logger("cube_bathymetry");
+    std::chrono::steady_clock::time_point submitted;
+  };
+
+  // publish_thread: the GridMap build and send on a worker thread.
+  bool publish_thread_ = true;
+  // Log throttles shared by the worker and the executor (runGridPublishJob).
+  std::atomic<std::int64_t> last_ca_log_ns_{0};
+  std::atomic<std::int64_t> last_publish_error_log_ns_{0};
+  // The worker uses phase_timings_ (declared earlier, so destroyed later) and
+  // the throttles above; ~CubeBathymetry ends it before anything else anyway.
+  std::unique_ptr<cube::CoalescingWorker<GridPublishJob>> publish_worker_;
+  // Test-only (CubeBathymetryTestAccess): called at the start of every grid
+  // publish job, on the thread that runs it, with whether the job carries a
+  // `grid` and how many ~/tiles tiles. Empty in production. Set only while no
+  // job runs; the worker's mutex orders the set before the job that reads it.
+  std::function<void(bool, std::size_t)> publish_job_test_hook_;
+
+  /// A cycle submitted while the previous one is still waiting replaces its
+  /// `grid` (only the newest window matters) and adds its tiles, newest per
+  /// index, so a merge never loses a tile's latest state.
+  static void mergeGridPublishJobs(GridPublishJob & waiting, GridPublishJob && newer)
+  {
+    if (newer.has_ca) {
+      waiting.has_ca = true;
+      waiting.ca_tiles = std::move(newer.ca_tiles);
+      waiting.ca_map_from_earth = newer.ca_map_from_earth;
+      waiting.ca_stamp_ns = newer.ca_stamp_ns;
+      waiting.ca_resident_tiles = newer.ca_resident_tiles;
+      waiting.ca_radius_m = newer.ca_radius_m;
+    }
+    for (auto & entry : newer.tiles) {
+      waiting.tiles.insert_or_assign(entry.first, std::move(entry.second));
+    }
+    waiting.map_frame = std::move(newer.map_frame);
+    waiting.cell_size = newer.cell_size;
+    waiting.grid_publisher = std::move(newer.grid_publisher);
+    waiting.tiles_publisher = std::move(newer.tiles_publisher);
+    waiting.logger = newer.logger;
+    // waiting.submitted stays: the wait is measured from the older cycle. A
+    // waiting ~/tiles part carries none (publishBounded), so the next cycle's
+    // first part brings its own.
+    if (waiting.submitted == std::chrono::steady_clock::time_point{}) {
+      waiting.submitted = newer.submitted;
+    }
+  }
+
+  /// Build and send a job's GridMaps. Runs on the publish worker (publish_thread)
+  /// or inline on the executor; reads only the job, and writes only the
+  /// thread-safe phase timings and the atomic log throttles. Contains every
+  /// exception: on the worker one would otherwise be swallowed unseen, and inline
+  /// it would end the node.
+  void runGridPublishJob(GridPublishJob & job)
+  {
+    if (publish_job_test_hook_) {
+      publish_job_test_hook_(job.has_ca, job.tiles.size());
+    }
+    if (job.submitted != std::chrono::steady_clock::time_point{}) {
+      phase_timings_.add("worker_wait", secondsSince(job.submitted));
+    }
+    if (job.has_ca && job.grid_publisher) {
+      const auto start = std::chrono::steady_clock::now();
+      try {
+        grid_map::GridMap map = cube::snapshotsToGridMap(
+          job.ca_tiles, job.map_frame, job.cell_size, job.ca_map_from_earth);
+        // No finite cells projected this cycle: nothing to publish.
+        if (map.exists("elevation")) {
+          map.setTimestamp(job.ca_stamp_ns);
+          auto message = grid_map::GridMapRosConverter::toMessage(map);
+          job.grid_publisher->publish(*message);
+          if (throttleDue(last_ca_log_ns_, 10.0)) {
+            RCLCPP_INFO_STREAM(job.logger,
+              "Published CA grid: " << job.ca_tiles.size() << " of " <<
+                job.ca_resident_tiles << " resident tiles in the " << job.ca_radius_m <<
+                "m window");
+          }
+        }
+      } catch (const std::exception & e) {
+        if (throttleDue(last_publish_error_log_ns_, 5.0)) {
+          RCLCPP_ERROR(job.logger, "Could not build or send the grid: %s", e.what());
+        }
+      }
+      phase_timings_.add("ca_build_send", secondsSince(start));
+    }
+    if (!job.tiles.empty() && job.tiles_publisher) {
+      const auto start = std::chrono::steady_clock::now();
+      for (const auto & entry : job.tiles) {
+        try {
+          grid_map::GridMap map = cube::snapshotsToGridMap(
+            {entry.second.snapshot}, job.map_frame, job.cell_size,
+            entry.second.map_from_earth);
+          if (!map.exists("elevation")) {
+            continue;
+          }
+          map.setTimestamp(entry.second.stamp_ns);
+          auto message = grid_map::GridMapRosConverter::toMessage(map);
+          job.tiles_publisher->publish(*message);
+        } catch (const std::exception & e) {
+          if (throttleDue(last_publish_error_log_ns_, 5.0)) {
+            RCLCPP_ERROR(job.logger, "Could not build or send a ~/tiles tile: %s", e.what());
+          }
+        }
+      }
+      phase_timings_.add("tiles_build_send", secondsSince(start));
+    }
+  }
+
+  /// Steady-clock log throttle that two threads may share.
+  static bool throttleDue(std::atomic<std::int64_t> & last_ns, double period_s)
+  {
+    const std::int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::int64_t last = last_ns.load();
+    if (last != 0 && now_ns - last < static_cast<std::int64_t>(period_s * 1e9)) {
+      return false;
+    }
+    return last_ns.compare_exchange_strong(last, now_ns);
+  }
+
+  /// Run one part of a cycle's job (publishBounded dispatches the `grid`, then
+  /// the ~/tiles): hand it to the worker, or run it here. Only the cycle's
+  /// first part sets the wait's start and counts a merge, so each stays once
+  /// per cycle: the second part folding into the first is the design, not a
+  /// backlog. Adds the hand-off time to @p handoff_s; returns whether
+  /// anything was dispatched.
+  bool dispatchGridPublishJob(GridPublishJob && job, bool first_part, double & handoff_s)
+  {
+    if (!job.has_ca && job.tiles.empty()) {
+      return false;
+    }
+    if (publish_worker_) {
+      const auto start = std::chrono::steady_clock::now();
+      if (first_part) {
+        job.submitted = start;
+      }
+      if (publish_worker_->submit(std::move(job)) && first_part) {
+        phase_timings_.count("grid_jobs_merged");
+      }
+      handoff_s += secondsSince(start);
+    } else {
+      runGridPublishJob(job);
+    }
+    return true;
+  }
+
+  /// A job with this cycle's frame, publishers and logger, and nothing to send.
+  GridPublishJob newGridPublishJob()
+  {
+    GridPublishJob job;
+    job.map_frame = map_frame_;
+    job.cell_size = cell_size_;
+    job.grid_publisher = grid_publisher_;
+    job.tiles_publisher = tiles_publisher_;
+    job.logger = get_logger();
+    return job;
+  }
+
+  /// Drop a waiting job and wait for a running one (reset: the waiting job
+  /// was built from the sheet being replaced).
+  void quiescePublishWorker()
+  {
+    if (publish_worker_ && publish_worker_->quiesce()) {
+      phase_timings_.count("grid_jobs_dropped");
+    }
+  }
+
+  /// The snapshots one publish cycle takes, one per tile even when a tile is in
+  /// the window AND changed, and the time taking them held the soundings thread.
+  struct SnapshotCache
+  {
+    std::map<gggs::GridIndex, std::shared_ptr<const cube::TileValuesSnapshot>> tiles;
+    double seconds = 0.0;
+
+    std::shared_ptr<const cube::TileValuesSnapshot> get(const cube::GeoGrid & grid)
+    {
+      const auto it = tiles.find(grid.index());
+      if (it != tiles.end()) {
+        return it->second;
+      }
+      const auto start = std::chrono::steady_clock::now();
+      auto snapshot = cube::snapshotTile(grid);
+      seconds += secondsSince(start);
+      tiles.emplace(grid.index(), snapshot);
+      return snapshot;
+    }
+  };
 
   // Bounded publish (#70, ADR-0001): a vessel-centered collision-avoidance window
   // on `grid` PLUS the incremental per-tile coverage stream on `~/tiles`.
   // Replaces the monolithic whole-survey publishGrid(). Eviction is NOT done here
   // -- it runs separately in pingCallback so a publish-time TF miss (which
   // early-returns below) can never stall RAM bounding while pings keep ingesting.
+  //
+  // Everything that reads or changes the sheet, the refresh tracker or the
+  // catalog runs here, on the soundings thread: the window selection, the tile
+  // snapshots and the quantized coverage push. Only the GridMap build and send
+  // is handed off (dispatchGridPublishJob), in two parts: the `grid` as soon as
+  // the window is prepared, so the collision-avoidance window does not wait for
+  // the coverage push (nor is held back by an error in it), then the ~/tiles.
+  // With the worker the second part waits behind the first, or merges into it
+  // while it still waits; either way `grid` goes out before this cycle's tiles.
   void publishBounded()
   {
     if(geo_map_sheet_->grids().empty()) {
@@ -1434,36 +1839,76 @@ private:
     if(!currentMapFromEarth(map_from_earth)) {
       return;
     }
-    publishCaGrid(map_from_earth);
-    publishDirtyTiles(map_from_earth);
+    SnapshotCache snapshots;
+    double handoff_s = 0.0;
+    GridPublishJob grid_job = newGridPublishJob();
+    prepareCaGrid(map_from_earth, grid_job, snapshots);
+    const bool grid_dispatched =
+      dispatchGridPublishJob(std::move(grid_job), true, handoff_s);
+    GridPublishJob tiles_job = newGridPublishJob();
+    const auto tiles_start = std::chrono::steady_clock::now();
+    const double before = snapshots.seconds;
+    publishDirtyTiles(map_from_earth, tiles_job, snapshots);
+    // The coverage push is the dirty-tile pass less its snapshots.
+    phase_timings_.add("coverage_push",
+      secondsSince(tiles_start) - (snapshots.seconds - before));
+    phase_timings_.add("snapshot", snapshots.seconds);
+    const bool tiles_dispatched =
+      dispatchGridPublishJob(std::move(tiles_job), !grid_dispatched, handoff_s);
+    if (publish_worker_ && (grid_dispatched || tiles_dispatched)) {
+      phase_timings_.add("handoff", handoff_s);
+    }
+  }
+
+  // The frame the `grid` window is centred on: window_frame when set (a static
+  // frame makes the window fixed), else the vessel's base_link_frame.
+  const std::string & windowCentreFrame() const
+  {
+    return window_frame_.empty() ? base_link_frame_ : window_frame_;
   }
 
   // Collision-avoidance grid: project only the resident tiles within
-  // ca_window_radius_m of the vessel onto the existing `grid` topic (bounded
-  // extent, unchanged contract). Unknown cells in the window are NaN (lethal
-  // under the costmap's unsurveyed_is_lethal). On a vessel-TF miss, reuse the last
-  // known vessel position so the window stays bounded through brief TF gaps; only
-  // before any fix has ever been seen do we fall back to the full resident set
-  // (itself bounded by eviction) so the CA grid stays alive rather than starving.
-  void publishCaGrid(const Eigen::Isometry3d & map_from_earth)
+  // ca_window_radius_m of the window centre (the vessel, or window_frame) onto
+  // the existing `grid` topic (bounded extent, unchanged contract). Unknown cells
+  // in the window are NaN (lethal under the costmap's unsurveyed_is_lethal). On a
+  // centre-TF miss, reuse the last known centre so the window stays bounded
+  // through brief TF gaps; only before any fix has ever been seen do we fall back
+  // to the full resident set (itself bounded by eviction) so the CA grid stays
+  // alive rather than starving. Selects and snapshots the window into @p job;
+  // runGridPublishJob builds and sends it.
+  void prepareCaGrid(
+    const Eigen::Isometry3d & map_from_earth, GridPublishJob & job, SnapshotCache & snapshots)
   {
     std::vector<std::shared_ptr<const cube::GeoGrid>> window;
     double lat = 0.0;
     double lon = 0.0;
-    if(lookupVesselLatLon(lat, lon)) {
+    const std::string & centre_frame = windowCentreFrame();
+    if(lookupVesselLatLon(centre_frame, lat, lon)) {
       last_vessel_lat_ = lat;
       last_vessel_lon_ = lon;
       have_vessel_pos_ = true;
       window = gridsInCaWindow(lat, lon);
     } else if(have_vessel_pos_) {
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
-        "No vessel transform earth <- " << base_link_frame_ << "; reusing the last "
-        "known vessel position to keep the CA window bounded");
+        "No window-centre transform earth <- " << centre_frame << "; reusing the "
+        "last known centre to keep the CA window bounded");
       window = gridsInCaWindow(last_vessel_lat_, last_vessel_lon_);
     } else {
-      RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
-        "No vessel transform earth <- " << base_link_frame_ << " yet; publishing "
-        "the full resident set as the CA grid (bounded by eviction)");
+      if (!window_frame_.empty()) {
+        // An explicitly set window_frame that has never resolved (a typo, or its
+        // static broadcaster not running) is a configuration error, not a TF gap:
+        // the window it asked for never exists.
+        RCLCPP_ERROR_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+          "window_frame '" << window_frame_ << "' has never resolved (no transform "
+          "earth <- " << window_frame_ << "): the grid window is NOT where it was set. "
+          "Publishing the full resident set as the CA grid, and this continues for as long "
+          "as the frame does not resolve. Check the frame name and that its transform is "
+          "broadcast.");
+      } else {
+        RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+          "No window-centre transform earth <- " << centre_frame << " yet; publishing "
+          "the full resident set as the CA grid (bounded by eviction)");
+      }
       for (const auto & g : geo_map_sheet_->grids()) {
         window.push_back(g);
       }
@@ -1471,19 +1916,16 @@ private:
     if(window.empty()) {
       return;
     }
-    grid_map::GridMap map = cube::geoGridsToGridMap(
-      window, map_frame_, cell_size_, map_from_earth);
-    if(!map.exists("elevation")) {
-      // No finite cells projected this cycle. Nothing to publish.
-      return;
+    job.has_ca = true;
+    for (const auto & grid : window) {
+      if (grid) {
+        job.ca_tiles.push_back(snapshots.get(*grid));
+      }
     }
-    stampGrid(map);
-    auto message = grid_map::GridMapRosConverter::toMessage(map);
-    grid_publisher_->publish(*message);
-    RCLCPP_INFO_STREAM_THROTTLE(get_logger(), *get_clock(), 10000,
-      "Published CA grid: " << window.size() << " of " <<
-      geo_map_sheet_->grids().size() << " resident tiles in the " <<
-      ca_window_radius_m_ << "m window");
+    job.ca_map_from_earth = map_from_earth;
+    job.ca_stamp_ns = sheetStampNs();
+    job.ca_resident_tiles = geo_map_sheet_->grids().size();
+    job.ca_radius_m = ca_window_radius_m_;
   }
 
   // --- whole-tile refresh queue (#112) ------------------------------------
@@ -1722,7 +2164,8 @@ private:
   // Incremental coverage: emit each changed tile as its own GridMap on ~/tiles,
   // then clear the publish-dirty set. Bounds per-message size to one tile and
   // per-cycle cost to the tiles that actually changed.
-  void publishDirtyTiles(const Eigen::Isometry3d & map_from_earth)
+  void publishDirtyTiles(
+    const Eigen::Isometry3d & map_from_earth, GridPublishJob & job, SnapshotCache & snapshots)
   {
     // One publish time stamps every tile this cycle: it is both the tile's
     // version (newest-wins, ADR-0008 D3) and its catalog version, so the two
@@ -1748,15 +2191,15 @@ private:
       if(!grid) {
         continue;
       }
-      std::vector<std::shared_ptr<const cube::GeoGrid>> one{grid};
-      grid_map::GridMap map = cube::geoGridsToGridMap(
-        one, map_frame_, cell_size_, map_from_earth);
-      if(!map.exists("elevation")) {
+      // The ~/tiles GridMap is built and sent by runGridPublishJob, from this
+      // snapshot. A tile with no finite cell projects to nothing and, as
+      // before, is skipped by the quantized push too.
+      auto snapshot = snapshots.get(*grid);
+      if(!cube::snapshotHasData(*snapshot)) {
         continue;
       }
-      stampGrid(map);
-      auto message = grid_map::GridMapRosConverter::toMessage(map);
-      tiles_publisher_->publish(*message);
+      job.tiles.insert_or_assign(
+        index, GridPublishJob::Tile{snapshot, map_from_earth, sheetStampNs()});
 
       // Quantized display tile (#78): push the changed tile and register its
       // version in the catalog. Either quantizer returns nullopt when there is
@@ -2422,6 +2865,9 @@ private:
   /// once. The old sheet is destroyed last, after everything else is swapped.
   void adoptSession(FreshSession && fresh)
   {
+    // A grid built from the previous sheet must not go out after the swap: the
+    // first grid after a reset holds only the new session's cells.
+    quiescePublishWorker();
     // Cursor/cache state that describes the PREVIOUS sheet's session. A fresh
     // sheet must not inherit any of it: the publish throttle would suppress the
     // first window, and a cached map<-earth transform or vessel fix would be
@@ -2476,10 +2922,14 @@ private:
   /// other callback groups belong to libraries and run on their own threads: the
   /// tf2_ros::TransformListener's (/tf, /tf_static), and under use_sim_time rclcpp's
   /// clock thread (/clock). They only feed the TF buffer and the clock, which a reset
-  /// does not replace; AllCallbacksShareTheDefaultGroup pins what they hold.) The
+  /// does not replace; AllCallbacksShareTheDefaultGroup pins what they hold. The
+  /// grid publish worker of publish_thread is a plain thread, not a callback group:
+  /// it reads only the snapshots a publish cycle handed it and never the sheet, and
+  /// adoptSession quiesces it before the swap.) The
   /// cost is that the prime is a whole-store disk read that BLOCKS the executor
   /// for its duration while the node is active (unlike configure): the
-  /// best-effort depth-5 ping subscription drops pings meanwhile.
+  /// best-effort ping subscription drops pings meanwhile once soundings_queue_depth
+  /// are queued.
   ///
   /// A reset also refuses when the running session primed prior-store tiles (it has
   /// the blunder gate) and the rebuild primes none: load() does not throw for a prior
@@ -2608,12 +3058,12 @@ private:
   /// the swap, outside the build's own try block.
   std::function<void()> reset_fault_injector_;
 
-  // Vessel lat/lon from earth <- base_link (translation = the ECEF position of
-  // the base_link origin).
-  bool lookupVesselLatLon(double & lat, double & lon)
+  // Lat/lon of a frame's origin from earth <- frame (translation = the ECEF
+  // position of the origin): the vessel's base_link, or the window frame.
+  bool lookupVesselLatLon(const std::string & frame, double & lat, double & lon)
   {
     geometry_msgs::msg::TransformStamped t;
-    if(!lookupAtOrLatest("earth", base_link_frame_, get_clock()->now(), t)) {
+    if(!lookupAtOrLatest("earth", frame, get_clock()->now(), t)) {
       return false;
     }
     gz4d::GeoPointECEF ecef(
@@ -2889,7 +3339,9 @@ private:
   // ping rate (#36), so an exact-stamp lookup routinely extrapolates. Platform
   // pose varies slowly relative to a ping interval, so the latest transform is
   // an acceptable placement -- far better than dropping the ping and silently
-  // emptying the grid. Mirrors detections_to_pointcloud (PR #33).
+  // emptying the grid. Mirrors detections_to_pointcloud (PR #33). Soundings
+  // clouds go through lookupForPing instead, which keeps this rule but drops a
+  // cloud stamped before the oldest pose sample held in its chain.
   bool lookupAtOrLatest(
     const std::string & target, const std::string & source,
     const rclcpp::Time & stamp, geometry_msgs::msg::TransformStamped & out)
@@ -2909,6 +3361,239 @@ private:
     }
   }
 
+  /// Outcome of the soundings path's transform lookup (lookupForPing).
+  enum class PingTransform
+  {
+    kFound,             ///< `out` holds the transform to place the cloud with
+    kOlderThanHistory,  ///< stamped before the oldest sample of an edge: drop it
+    kNone,              ///< no transform earth <- frame at all
+  };
+
+  /// earth <- @p source for a soundings cloud stamped @p stamp: lookupAtOrLatest's
+  /// rule (the exact stamp, else the latest transform), EXCEPT for a cloud stamped
+  /// before the oldest sample some dynamic edge of the chain still holds. Placing
+  /// such a cloud with the latest transform would put it where the vessel is NOW,
+  /// with today's heading, roll and pitch, and those wrong soundings would stay in
+  /// the CUBE hypotheses, the draft store and the `grid` window until a reset. It
+  /// is dropped and counted instead.
+  ///
+  /// The decision is per edge, read from tf2 and not from the exception text:
+  ///  - The lookup at the stamp walks the chain edge by edge and stops at the
+  ///    first edge that cannot serve it; tf2::BackwardExtrapolationException
+  ///    means that edge holds two or more samples and the stamp is before its
+  ///    oldest one. Dropped.
+  ///  - Any other extrapolation failure (forward on some edge, or an edge holding
+  ///    one sample: tf2::NoDataForExtrapolationException) falls back to the lookup
+  ///    at TimePointZero, which is at the chain's latest common time C, the
+  ///    minimum over the dynamic edges of their newest stamps. If C is AFTER the
+  ///    stamp, every edge's newest sample is after the stamp, so the edge that
+  ///    failed has none at or before it: the stamp is before that edge's oldest
+  ///    (or only) sample. Dropped. If C is before the stamp, the stamp is newer
+  ///    than the latest common pose (a pose source slower than the sonar, #36)
+  ///    and the latest transform is used, as before. A stamp that is backward on
+  ///    one edge and forward on another is caught either way: whichever tf2
+  ///    meets first, the lookup at C then fails too (C is before that edge's
+  ///    oldest sample), and the cloud is not placed.
+  ///  - The tf listener fills the buffer from its own thread, so a sample newer
+  ///    than the stamp can land between the two lookups: the stamp was forward
+  ///    on the first and is interpolable now, yet C is after it. So when the
+  ///    first failure was not backward and C is after the stamp, the lookup at
+  ///    the stamp is tried once more. Success: that transform, at the cloud's
+  ///    own stamp, is used. Backward: the stamp is before an edge's oldest
+  ///    sample, dropped. Any other failure (an edge still holding one sample,
+  ///    now after the stamp; the buffer cleared meanwhile): the rule above,
+  ///    dropped, since C is after the stamp. Only a lookup at the stamp, or the
+  ///    latest transform when C is before the stamp, is ever returned as found.
+  ///
+  /// tf2 cannot tell a sample pruned from the buffer (the node fell behind the
+  /// stream, by up to the cache length on a fast edge) from one never received
+  /// (a cloud stamped before the first pose sample at start-up). Both are
+  /// dropped: in neither case is there a pose for the cloud, and the start-up
+  /// loss is at most the clouds queued before the pose source began. A
+  /// static-only chain never fails at any stamp (StaticCache), so it is never
+  /// dropped. @p behind_s is set to how far the stamp is before the latest
+  /// common time when the fallback lookup succeeded (negative: after it), and to
+  /// NaN when it did not.
+  PingTransform lookupForPing(
+    const std::string & source, const rclcpp::Time & stamp,
+    geometry_msgs::msg::TransformStamped & out, double & behind_s)
+  {
+    return decidePingTransform(
+      [this, &source, &stamp](bool latest) {
+        return latest ?
+               tf_buffer_->lookupTransform("earth", source, tf2::TimePointZero) :
+               tf_buffer_->lookupTransform("earth", source, stamp);
+      },
+      stamp, out, behind_s);
+  }
+
+  /// lookupForPing's decision, with the lookup passed in so a test can change
+  /// the buffer between lookups. @p lookup (false) is earth <- source at
+  /// @p stamp, @p lookup (true) the latest transform (tf2::TimePointZero); each
+  /// returns the transform or throws tf2::TransformException. @p out is written
+  /// only when the result is kFound.
+  template<typename Lookup>
+  static PingTransform decidePingTransform(
+    Lookup && lookup, const rclcpp::Time & stamp,
+    geometry_msgs::msg::TransformStamped & out, double & behind_s)
+  {
+    behind_s = std::numeric_limits<double>::quiet_NaN();
+    bool backward = false;
+    try {
+      out = lookup(false);
+      return PingTransform::kFound;
+    } catch (const tf2::BackwardExtrapolationException &) {
+      backward = true;
+    } catch (const tf2::ExtrapolationException &) {
+      // Forward or single-sample: decided from the latest common time below.
+    } catch (const tf2::TransformException &) {
+      return PingTransform::kNone;
+    }
+    geometry_msgs::msg::TransformStamped latest;
+    bool have_latest = true;
+    try {
+      latest = lookup(true);
+    } catch (const tf2::TransformException &) {
+      have_latest = false;
+    }
+    if (have_latest) {
+      const std::int64_t behind_ns =
+        rclcpp::Time(latest.header.stamp).nanoseconds() - stamp.nanoseconds();
+      behind_s = static_cast<double>(behind_ns) * 1e-9;
+      if (behind_ns > 0) {
+        if (!backward) {
+          // A sample newer than the stamp may have arrived since the first
+          // lookup (see the doc comment): try the stamp once more.
+          try {
+            out = lookup(false);
+            return PingTransform::kFound;
+          } catch (const tf2::TransformException &) {
+            // Backward, or still no sample at or before the stamp: dropped.
+          }
+        }
+        backward = true;
+      }
+    }
+    if (backward) {
+      return PingTransform::kOlderThanHistory;
+    }
+    if (!have_latest) {
+      return PingTransform::kNone;
+    }
+    out = latest;
+    return PingTransform::kFound;
+  }
+
+  static double secondsSince(std::chrono::steady_clock::time_point start)
+  {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  }
+
+  static std::int64_t systemNowNs()
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  }
+
+  static std::int64_t steadyNowNs()
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  /// A timer callback that also records how long it held the executor, under
+  /// @p phase in the periodic ingest report: every timer runs on the thread that
+  /// takes the soundings, so its time is time the soundings queue fills.
+  std::function<void()> timedCallback(const char * phase, void (CubeBathymetry::* fn)())
+  {
+    timer_phases_.insert(phase);
+    return [this, phase, fn]() {
+             const auto start = std::chrono::steady_clock::now();
+             (this->*fn)();
+             phase_timings_.add(phase, secondsSince(start));
+           };
+  }
+
+  /// The soundings subscription's callback: account for the message (receipt
+  /// time, publisher sequence number, stamp, age), then ingest it.
+  void soundingsCallback(
+    const sensor_msgs::msg::PointCloud2::UniquePtr & msg, const rclcpp::MessageInfo & info)
+  {
+    const auto start = std::chrono::steady_clock::now();
+    const bool active =
+      get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+    if (active && msg) {
+      const rmw_message_info_t & rmw_info = info.get_rmw_message_info();
+      cube::IngestSample sample;
+      sample.source = msg->header.frame_id;
+      sample.publisher.assign(
+        reinterpret_cast<const char *>(rmw_info.publisher_gid.data),
+        sizeof(rmw_info.publisher_gid.data));
+      sample.sequence = rmw_info.publication_sequence_number;
+      sample.stamp_s = rclcpp::Time(msg->header.stamp).seconds();
+      sample.now_s = now().seconds();
+      sample.received_ns = rmw_info.received_timestamp;
+      sample.callback_ns = systemNowNs();
+      sample.callback_steady_ns = steadyNowNs();
+      ingest_stats_.record(sample);
+    }
+    pingCallback(msg);
+    if (active) {
+      ingest_stats_.recordCallbackDuration(secondsSince(start));
+    }
+  }
+
+  /// Periodic soundings drop/lag report (every ingest_report_interval while
+  /// ACTIVE). No line when no cloud arrived in the window and only the timers
+  /// of timer_phases_ and the publish worker's phases ran
+  /// (cube::ingestWindowIsIdle). What the numbers mean:
+  ///  - "missing by publisher seq": EXACT count of clouds a publisher numbered
+  ///    that this subscription never took: lost on the wire, or overwritten in
+  ///    the best-effort KEEP_LAST queue while the executor was busy. Needs an
+  ///    rmw that fills publication_sequence_number (Fast DDS does; "n/a"
+  ///    otherwise). It cannot see clouds published before the first one taken.
+  ///  - "est. missing by stamp gaps": HEURISTIC, from header stamps against the
+  ///    source's recent intervals (cube::IngestStats, re-learned when the
+  ///    cadence changes); it also counts a sonar that paused, so it makes
+  ///    the line a WARN only for a source without sequence numbers.
+  ///  - queue wait: middleware receipt to callback entry, the backlog in time;
+  ///    "~N of depth D queued" is that times the arrival rate.
+  ///  - the longest gap between callbacks: a stalled executor, or no traffic;
+  ///    "executor stalls" counts only the gaps over the threshold whose ending
+  ///    message had waited in the queue for most of the gap, or for longer
+  ///    than the threshold (IngestStats).
+  ///  - "dropped by the node": EXACT count of whole clouds taken and then
+  ///    dropped by pingCallback (no transform, older than the tf history,
+  ///    unreadable), per source. Per-point drops inside a cloud are not counted
+  ///    (their own throttled WARN covers them), nor clouds taken while inactive
+  ///    (not recorded at all).
+  /// WARN when anything was missing (by sequence; by stamp gaps only without
+  /// sequence numbers) or dropped, or the executor stalled, else INFO
+  /// (IngestReport::warrants_warning).
+  void logIngestReport()
+  {
+    const cube::IngestReport report = ingest_stats_.take(steadyNowNs());
+    auto phases = phase_timings_.takeDurations();
+    auto counters = phase_timings_.takeCounters();
+    // The worker's phases (publish_thread) follow a cloud of this window or
+    // the last; alone they are no traffic either.
+    std::set<std::string> quiet_phases = timer_phases_;
+    quiet_phases.insert(cube::publishWorkerPhases().begin(), cube::publishWorkerPhases().end());
+    if (cube::ingestWindowIsIdle(report, phases, counters, quiet_phases)) {
+      // No cloud arrived and only the periodic timers (or the tail of a grid
+      // job) ran: an idle node is silent. Their timings for this window are
+      // dropped with it.
+      return;
+    }
+    const std::string line =
+      cube::formatIngestReport(report, soundings_queue_depth_, phases, counters);
+    if (report.warrants_warning()) {
+      RCLCPP_WARN(get_logger(), "%s", line.c_str());
+    } else {
+      RCLCPP_INFO(get_logger(), "%s", line.c_str());
+    }
+  }
+
   void pingCallback(const sensor_msgs::msg::PointCloud2::UniquePtr & msg)
   {
     if (get_current_state().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
@@ -2920,12 +3605,37 @@ private:
     // mirroring bag_to_geotiff.cpp:553-559. The published grid_map stays in
     // map_frame_ -- publishGrid() projects the GeoMapSheet back at publish time.
     geometry_msgs::msg::TransformStamped transform;
-    if(!lookupAtOrLatest("earth", msg->header.frame_id,
-        rclcpp::Time(msg->header.stamp), transform))
-    {
+    double behind_s = 0.0;
+    const PingTransform found = lookupForPing(
+      msg->header.frame_id, rclcpp::Time(msg->header.stamp), transform, behind_s);
+    if (found == PingTransform::kNone) {
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
         "No transform earth <- " << msg->header.frame_id <<
         " (at ping time or latest); dropping ping -- grid will not update");
+      ingest_stats_.recordDropped(msg->header.frame_id, cube::IngestDropReason::kNoTransform);
+      return;
+    }
+    if (found == PingTransform::kOlderThanHistory) {
+      ++pings_dropped_older_than_tf_history_;
+      const double history_s = std::chrono::duration<double>(
+        tf_buffer_->getCacheLength()).count();
+      std::ostringstream when;
+      if (std::isfinite(behind_s)) {
+        when << behind_s << " s before the latest transform earth <- " << msg->header.frame_id;
+      } else {
+        when << "before the oldest pose held for earth <- " << msg->header.frame_id <<
+          " (no latest transform either)";
+      }
+      RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
+        "Dropping a soundings cloud in " << msg->header.frame_id << " stamped " <<
+        when.str() << ": it is older than the oldest sample of a transform in its chain "
+        "(the tf buffer keeps " << history_s << " s per transform), so there is no pose "
+        "for it and the latest one would misplace it (" << pings_dropped_older_than_tf_history_ <<
+        " dropped so far). Causes: the node falling behind the soundings stream; the "
+        "sonar host's clock running behind the pose host's (check time sync if every "
+        "cloud is dropped); or a cloud that predates the first pose received (start-up).");
+      ingest_stats_.recordDropped(
+        msg->header.frame_id, cube::IngestDropReason::kOlderThanTfHistory);
       return;
     }
 
@@ -3044,6 +3754,7 @@ private:
       // Missing field in the cloud, etc. -- don't let it kill the callback.
       RCLCPP_WARN_STREAM_THROTTLE(get_logger(), *get_clock(), 5000,
         "Could not read soundings cloud: " << e.what());
+      ingest_stats_.recordDropped(msg->header.frame_id, cube::IngestDropReason::kUnreadable);
       return;
     }
 
@@ -3102,13 +3813,17 @@ private:
 
     if(last_grid_publish_time_.nanoseconds() == 0 ||
       rclcpp::Time(msg->header.stamp) - last_grid_publish_time_ >
-      rclcpp::Duration::from_seconds(5.0))
+      rclcpp::Duration::from_seconds(grid_publish_interval_s_))
     {
+      const auto publish_start = std::chrono::steady_clock::now();
       publishBounded();
+      phase_timings_.add("publish", secondsSince(publish_start));
       // Evict OUTSIDE publishBounded so RAM bounding runs even when a publish-time
       // TF miss makes publishBounded early-return (#70 review): eviction depends
       // only on the draft store, not on any transform.
+      const auto evict_start = std::chrono::steady_clock::now();
       evictColdTiles();
+      phase_timings_.add("evict", secondsSince(evict_start));
       last_grid_publish_time_ = msg->header.stamp;
     }
   }
@@ -3126,6 +3841,10 @@ private:
 /// callback it is running has finished, which is what keeps the flush from
 /// racing a callback. If a callback throws out of spin(), the flush still runs
 /// (the executor has stopped by then) before the exception goes on.
+///
+/// The grid publish worker is stopped first (stopPublishWorker): the signal
+/// makes no transition, so without this a waiting job would run on until the
+/// node's destructor, after main's rclcpp::shutdown().
 inline void spinUntilStopped(
   const std::shared_ptr<CubeBathymetry> & node,
   rclcpp::executors::SingleThreadedExecutor & executor)
@@ -3134,9 +3853,11 @@ inline void spinUntilStopped(
   try {
     executor.spin();
   } catch (...) {
+    node->stopPublishWorker();
     node->flushForStop();
     throw;
   }
+  node->stopPublishWorker();
   node->flushForStop();
 }
 

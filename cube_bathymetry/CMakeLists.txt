@@ -283,6 +283,19 @@ install(TARGETS cube_bathymetry_sonar_info_curve EXPORT export_${PROJECT_NAME}
   RUNTIME DESTINATION bin
 )
 
+# Soundings drop/lag accounting for the live node's periodic log. Own target with
+# no ROS dependency, so the gap detection, ages and rates are unit-testable
+# without a middleware.
+add_library(cube_bathymetry_ingest_stats src/ingest_stats.cpp)
+target_link_libraries(cube_bathymetry_ingest_stats
+  cube_bathymetry
+)
+install(TARGETS cube_bathymetry_ingest_stats EXPORT export_${PROJECT_NAME}
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+
 # Forward constant-gradient SSP ray tracer (#126). Own target with NO
 # dependencies beyond the standard library — shared forward model for the
 # unh_marine_autonomy#300 phase-2 inversion and marine_perception_tools#28,
@@ -328,6 +341,7 @@ target_link_libraries(cube_bathymetry_node_link INTERFACE
   cube_bathymetry_grid_projection
   cube_bathymetry_quantize_tile   # GeoGrid -> SonarVisualizationTile (#78)
   cube_bathymetry_sonar_info_curve  # SonarInfo curve delivery (#102)
+  cube_bathymetry_ingest_stats  # soundings drop/lag log
   cube_bathymetry_store_import   # geoGridToTile / loadIntoSheet + store (#21)
   marine_bathymetry_store::marine_bathymetry_store  # saveTile / load / store API
   marine_tiled_raster_store::marine_tiled_raster_store  # TileCatalogBuilder (#230)
@@ -485,6 +499,16 @@ if(BUILD_TESTING)
     GAIN_DECLARATION_FIXTURE_FILE="${CMAKE_CURRENT_SOURCE_DIR}/test/data/gain_declaration_v1.csv")
   target_link_libraries(test_node_lifecycle cube_bathymetry_node_link)
   set_tests_properties(test_node_lifecycle PROPERTIES
+    ENVIRONMENT "${CUBE_ISOLATED_TEST_ENV}")
+
+  # The `grid` window: window_frame (a fixed window for a multi-vessel node) and
+  # grid_publish_interval. Drives the node through its ping callback and a real
+  # `grid` subscriber, so it shares the lifecycle test's isolated DDS environment.
+  ament_add_gtest(test_grid_window test/test_grid_window.cpp TIMEOUT 120)
+  target_include_directories(test_grid_window PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test_grid_window cube_bathymetry_node_link)
+  set_tests_properties(test_grid_window PROPERTIES
     ENVIRONMENT "${CUBE_ISOLATED_TEST_ENV}")
 
   # reset_cube_nodes.sh against a stub `ros2` on PATH (#164, #167), 21 case groups:
@@ -657,6 +681,15 @@ if(BUILD_TESTING)
   target_link_libraries(test_beam_ledger cube_bathymetry_derived_tiles)
   target_compile_definitions(test_beam_ledger PRIVATE
     BEAM_LEDGER_GOLDEN_FILE="${CMAKE_CURRENT_SOURCE_DIR}/test/data/beam_ledger_v1.bin")
+
+  ament_add_gtest(test_ingest_stats test/test_ingest_stats.cpp)
+  target_link_libraries(test_ingest_stats cube_bathymetry_ingest_stats)
+
+  # The grid publish split (publish_thread): CoalescingWorker, snapshot projection
+  # equal to the pre-split projection, an ingest-while-publishing stress case (the
+  # data-race check under -fsanitize=thread) and step timings. No DDS traffic.
+  ament_add_gtest(test_publish_worker test/test_publish_worker.cpp TIMEOUT 300)
+  target_link_libraries(test_publish_worker cube_bathymetry_node_link)
 
   ament_add_gtest(test_detections_projector test/test_detections_projector.cpp)
   target_link_libraries(test_detections_projector cube_bathymetry)
