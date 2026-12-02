@@ -23,6 +23,7 @@
 #include "cube_bathymetry/grid_projection.h"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
@@ -67,8 +68,27 @@ inline void projectCellCenter(
 
 }  // namespace
 
-grid_map::GridMap geoGridsToGridMap(
-  const std::vector<std::shared_ptr<const GeoGrid>> & grids,
+std::shared_ptr<const TileValuesSnapshot> snapshotTile(const GeoGrid & grid)
+{
+  auto snapshot = std::make_shared<TileValuesSnapshot>(TileValuesSnapshot{grid.index(), {}});
+  const std::vector<DepthAndUncertainty> values = grid.values();
+  std::size_t finite = 0;
+  for (const auto & v : values) {
+    finite += std::isnan(v.depth) ? 0 : 1;
+  }
+  snapshot->cells.reserve(finite);
+  for (std::size_t k = 0; k < values.size(); ++k) {
+    if (!std::isnan(values[k].depth)) {
+      snapshot->cells.push_back(
+        TileValuesSnapshot::Cell{static_cast<std::uint32_t>(k), values[k].depth,
+          values[k].uncertainty});
+    }
+  }
+  return snapshot;
+}
+
+grid_map::GridMap snapshotsToGridMap(
+  const std::vector<std::shared_ptr<const TileValuesSnapshot>> & tiles,
   const std::string & map_frame,
   double cell_size_m,
   const Eigen::Isometry3d & map_from_earth)
@@ -86,11 +106,11 @@ grid_map::GridMap geoGridsToGridMap(
   double max_x = -std::numeric_limits<double>::infinity();
   double max_y = -std::numeric_limits<double>::infinity();
 
-  for (const auto & grid : grids) {
-    if (!grid) {
+  for (const auto & tile : tiles) {
+    if (!tile) {
       continue;
     }
-    const gggs::GridIndex & index = grid->index();
+    const gggs::GridIndex & index = tile->index;
 
     // Half-cell offsets in degrees: latitudinal span is uniform across the grid;
     // longitudinal span is per-grid (polar-scaled) but constant within one grid.
@@ -99,13 +119,13 @@ grid_map::GridMap geoGridsToGridMap(
     const double half_lon_cell =
       0.5 * index.longitudinalSpan() / gggs::GridIndex::cellColumnCount();
 
-    const std::vector<DepthAndUncertainty> values = grid->values();
-
+    // Walk the tile's cells in values() order and pick out the snapshot's,
+    // which are the non-NaN ones in the same order.
+    auto v = tile->cells.begin();
     gggs::CellAreaIterator it(index);
-    std::size_t k = 0;
-    for (; it.valid() && k < values.size(); it.next(), ++k) {
-      const DepthAndUncertainty & v = values[k];
-      if (std::isnan(v.depth)) {
+    std::uint32_t k = 0;
+    for (; it.valid() && v != tile->cells.end(); it.next(), ++k) {
+      if (v->offset != k) {
         continue;
       }
       const auto sw = (*it).position();  // GeoPoint, SW corner of the cell
@@ -116,7 +136,8 @@ grid_map::GridMap geoGridsToGridMap(
       double y = 0.0;
       projectCellCenter(lat, lon, map_from_earth, x, y);
 
-      cells.push_back(ProjectedCell{x, y, v.depth, v.uncertainty});
+      cells.push_back(ProjectedCell{x, y, v->depth, v->uncertainty});
+      ++v;
       min_x = std::min(min_x, x);
       min_y = std::min(min_y, y);
       max_x = std::max(max_x, x);
@@ -152,6 +173,24 @@ grid_map::GridMap geoGridsToGridMap(
   }
 
   return map;
+}
+
+grid_map::GridMap geoGridsToGridMap(
+  const std::vector<std::shared_ptr<const GeoGrid>> & grids,
+  const std::string & map_frame,
+  double cell_size_m,
+  const Eigen::Isometry3d & map_from_earth)
+{
+  // Snapshot, then project: the same two steps the live node splits across its
+  // ingest thread and its publish worker, so both paths give the same map.
+  std::vector<std::shared_ptr<const TileValuesSnapshot>> tiles;
+  tiles.reserve(grids.size());
+  for (const auto & grid : grids) {
+    if (grid) {
+      tiles.push_back(snapshotTile(*grid));
+    }
+  }
+  return snapshotsToGridMap(tiles, map_frame, cell_size_m, map_from_earth);
 }
 
 grid_map::GridMap geoMapSheetToGridMap(

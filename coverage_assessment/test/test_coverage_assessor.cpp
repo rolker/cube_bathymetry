@@ -421,19 +421,24 @@ TEST(CoverageAssessor, WaterSurfaceShiftChangesTheVerdict)
   const RegisteredArea area = makeArea(square10(), standard(0.5, 0.1));
   EXPECT_EQ(assess(area, {&src}, 0.0).area_meeting_standard, 0.0);
   EXPECT_EQ(assess(area, {&src}, 8.0).area_meeting_standard, 100.0);
-  // The surface moves the covered area too: at -3 the seabed (-2) is above it.
+  // The surface no longer moves the covered area (it used to: under the old rule
+  // a seabed above the surface was not covered). At -3 the seabed (-2) is above
+  // it: still covered, and judged at depth 0, allowance a = 0.5 < 0.6, so it fails.
   const AreaAssessment above = assess(area, {&src}, -3.0);
-  EXPECT_EQ(above.area_covered, 0.0);
+  EXPECT_EQ(above.area_covered, 100.0);
   EXPECT_EQ(above.area_meeting_standard, 0.0);
   expectInvariants(above);
 }
 
-TEST(CoverageAssessor, NegativeDepthIsNotCoveredAndCellsBelowMinusOneAreCounted)
+TEST(CoverageAssessor, NegativeDepthIsCoveredAndCellsBelowMinusOneAreCounted)
 {
-  // Surface 0; elevation = -depth, so elevation +3 is depth -3 (not covered,
-  // counted), +0.5 is depth -0.5 (not covered, not counted: within the margin),
+  // Was NegativeDepthIsNotCoveredAndCellsBelowMinusOneAreCounted, which asserted
+  // the old rule (a negative depth does not cover; covered 30). Now every finite
+  // elevation covers, and the count of cells below -1 m is unchanged.
+  // Surface 0; elevation = -depth, so elevation +3 is depth -3 (covered,
+  // counted), +0.5 is depth -0.5 (covered, not counted: within the margin),
   // +1 is exactly -1 (not counted: the margin is strict), 0 is depth 0
-  // (covered), -5 is depth 5 (covered).
+  // (covered), -5 is depth 5 (covered), NaN does not cover.
   const auto src = makeSource(
     [](int i, int, float * e, float * u) {
       static const float elev[10] = {3.0f, 3.0f, 3.0f, 0.5f, 1.0f, 0.0f, -5.0f, -5.0f, kNan, kNan};
@@ -443,13 +448,15 @@ TEST(CoverageAssessor, NegativeDepthIsNotCoveredAndCellsBelowMinusOneAreCounted)
   const RegisteredArea area = makeArea(square10(), standard(0.5, 0.0));
   const AreaAssessment a = assess(area, {&src});
   EXPECT_EQ(a.area_total, 100.0);
-  EXPECT_EQ(a.area_covered, 30.0);  // columns 5, 6, 7
-  EXPECT_EQ(a.area_meeting_standard, 30.0);
-  EXPECT_EQ(a.sources[0].area_covered, 30.0);
+  EXPECT_EQ(a.area_covered, 80.0);  // columns 0 to 7
+  EXPECT_EQ(a.area_meeting_standard, 80.0);  // 0.1 <= a everywhere
+  EXPECT_EQ(a.sources[0].area_covered, 80.0);
+  EXPECT_EQ(a.sources[0].area_unique, 80.0);
   EXPECT_EQ(a.cells_above_surface, 30u);  // columns 0, 1, 2 only
-  EXPECT_EQ(a.verdict[4 * 10 + 0], kNotCovered);
-  EXPECT_EQ(a.verdict[4 * 10 + 3], kNotCovered);
+  EXPECT_EQ(a.verdict[4 * 10 + 0], kMeetsStandard);
+  EXPECT_EQ(a.verdict[4 * 10 + 3], kMeetsStandard);
   EXPECT_EQ(a.verdict[4 * 10 + 5], kMeetsStandard);
+  EXPECT_EQ(a.verdict[4 * 10 + 8], kNotCovered);
   expectInvariants(a);
 }
 
@@ -460,7 +467,205 @@ TEST(CoverageAssessor, NegativeDepthOutsideThePolygonIsNotCounted)
     makeArea({{0.0, 0.0}, {4.0, 0.0}, {4.0, 4.0}, {0.0, 4.0}}, standard(0.5, 0.0));
   const AreaAssessment a = assess(area, {&src});
   EXPECT_EQ(a.cells_above_surface, 16u);
-  EXPECT_EQ(a.area_covered, 0.0);
+  EXPECT_EQ(a.area_covered, 16.0);  // was 0 under the old rule; dried cells cover
+}
+
+TEST(CoverageAssessor, FallingTideDoesNotUncoverACell)
+{
+  // Elevation -2 everywhere, uncertainty 0.4, a = 0.5, b = 0.1. High water (+1):
+  // depth 3. Low water (-3): depth -1, the cell dries. It stays covered, and
+  // meets: judged at depth 0 the allowance is a = 0.5 >= 0.4.
+  const auto src = uniformSource(-2.0f, 0.4f);
+  const RegisteredArea area = makeArea(square10(), standard(0.5, 0.1));
+  const AreaAssessment high = assess(area, {&src}, 1.0);
+  const AreaAssessment low = assess(area, {&src}, -3.0);
+  EXPECT_EQ(high.area_covered, 100.0);
+  EXPECT_EQ(low.area_covered, 100.0);
+  EXPECT_EQ(high.area_meeting_standard, 100.0);
+  EXPECT_EQ(low.area_meeting_standard, 100.0);
+  EXPECT_EQ(low.sources[0].area_covered, 100.0);
+  EXPECT_EQ(low.sources[0].area_meeting_standard, 100.0);
+  EXPECT_EQ(low.sources[0].area_unique, 100.0);
+  EXPECT_EQ(low.cells_above_surface, 0u);  // -1 is within the margin
+  expectInvariants(high);
+  expectInvariants(low);
+}
+
+TEST(CoverageAssessor, DriedCellIsJudgedAtDepthZero)
+{
+  // a = 0.5, b = 0.1, surface 0, elevation +2 (depth -2). Judged at depth 0 the
+  // allowance is a = 0.5. Had the raw depth been used, allowed(-2) = 0.5385 would
+  // accept 0.51; at depth 0 it must not.
+  const RegisteredArea area = makeArea(square10(), standard(0.5, 0.1));
+  const auto at = uniformSource(2.0f, 0.5f);
+  const auto over = uniformSource(2.0f, 0.51f);
+  const AreaAssessment a = assess(area, {&at});
+  EXPECT_EQ(a.area_covered, 100.0);
+  EXPECT_EQ(a.area_meeting_standard, 100.0);
+  EXPECT_EQ(a.sources[0].area_meeting_standard, 100.0);
+  expectInvariants(a);
+  const AreaAssessment b = assess(area, {&over});
+  EXPECT_EQ(b.area_covered, 100.0);
+  EXPECT_EQ(b.area_meeting_standard, 0.0);
+  EXPECT_EQ(b.sources[0].area_meeting_standard, 0.0);
+  EXPECT_EQ(b.verdict[5 * 10 + 5], kBelowStandard);
+  expectInvariants(b);
+
+  // A dried cell that has no uncertainty covers but does not meet.
+  const auto no_unc = uniformSource(2.0f, kNan);
+  const AreaAssessment c = assess(area, {&no_unc});
+  EXPECT_EQ(c.area_covered, 100.0);
+  EXPECT_EQ(c.area_meeting_standard, 0.0);
+  expectInvariants(c);
+}
+
+TEST(CoverageAssessor, DriedAndSubmergedWithEqualUncertaintyTheDriedOneSuppliesTheVerdict)
+{
+  // a = 0.5, b = 0.1; both sources 0.52. Submerged at depth 10 alone meets
+  // (allowed 1.118); dried at depth -2, judged at 0 (allowed 0.5), fails. The tie
+  // goes to the shallower judged depth, the dried one, so the union fails in
+  // either order. (At the raw depth -2 the allowance would be 0.5385 and pass.)
+  const RegisteredArea area = makeArea(square10(), standard(0.5, 0.1));
+  const auto submerged = uniformSource(-10.0f, 0.52f);
+  const auto dried = uniformSource(2.0f, 0.52f);
+  const AreaAssessment sd = assess(area, {&submerged, &dried});
+  const AreaAssessment ds = assess(area, {&dried, &submerged});
+  EXPECT_EQ(sd.area_covered, 100.0);
+  EXPECT_EQ(sd.area_meeting_standard, 0.0);
+  EXPECT_EQ(ds.area_meeting_standard, 0.0);
+  EXPECT_EQ(sd.sources[0].area_meeting_standard, 100.0);
+  EXPECT_EQ(sd.sources[1].area_meeting_standard, 0.0);
+  EXPECT_EQ(sd.sources[1].area_covered, 100.0);
+  expectInvariants(sd);
+  expectInvariants(ds);
+}
+
+TEST(CoverageAssessor, UniqueAndPerSourceCountDriedCells)
+{
+  // Surface 0. A has dried ground (elevation +1) over columns 0 to 5; B has
+  // submerged seabed (elevation -5) over columns 4 to 9. Each covers 60, they
+  // share columns 4 and 5, so each has 40 unique and the union covers 100.
+  const auto dried = makeSource(
+    [](int i, int, float * e, float * u) {
+      if (i <= 5) {
+        *e = 1.0f;
+        *u = 0.2f;
+      }
+    });
+  const auto submerged = makeSource(
+    [](int i, int, float * e, float * u) {
+      if (i >= 4) {
+        *e = -5.0f;
+        *u = 0.2f;
+      }
+    });
+  const RegisteredArea area = makeArea(square10(), standard(0.5, 0.0));
+  const AreaAssessment a = assess(area, {&dried, &submerged});
+  EXPECT_EQ(a.area_covered, 100.0);
+  EXPECT_EQ(a.area_meeting_standard, 100.0);
+  EXPECT_EQ(a.sources[0].area_covered, 60.0);
+  EXPECT_EQ(a.sources[0].area_meeting_standard, 60.0);
+  EXPECT_EQ(a.sources[0].area_unique, 40.0);
+  EXPECT_EQ(a.sources[1].area_covered, 60.0);
+  EXPECT_EQ(a.sources[1].area_meeting_standard, 60.0);
+  EXPECT_EQ(a.sources[1].area_unique, 40.0);
+  expectInvariants(a);
+}
+
+TEST(CoverageAssessor, MixedDriedAndSubmergedCellsKeepTheInvariantsAtEveryTide)
+{
+  // a = 0.5, b = 0.1. A: elevation +1 over columns 0 to 5 (dried at surface 0),
+  // uncertainty 0.3 in columns 0 and 1, 0.55 in 2 to 5. B: elevation -10 over
+  // columns 4 to 9 except 8 and 9 (submerged), uncertainty 0.6. Columns 8 and 9
+  // have nothing. At surface 0: columns 0-1 dried and meet (0.3 <= a); 2-3 dried
+  // and fail (0.55 > a); 4-5 both, A wins with the smaller uncertainty and fails
+  // at depth 0 although B alone meets (allowed(10) = 1.118); 6-7 B only, meet.
+  const auto a_src = makeSource(
+    [](int i, int, float * e, float * u) {
+      if (i <= 5) {
+        *e = 1.0f;
+        *u = i <= 1 ? 0.3f : 0.55f;
+      }
+    });
+  const auto b_src = makeSource(
+    [](int i, int, float * e, float * u) {
+      if (i >= 4 && i <= 7) {
+        *e = -10.0f;
+        *u = 0.6f;
+      }
+    });
+  const RegisteredArea area = makeArea(square10(), standard(0.5, 0.1));
+  const AreaAssessment z = assess(area, {&a_src, &b_src}, 0.0);
+  EXPECT_EQ(z.area_total, 100.0);
+  EXPECT_EQ(z.area_covered, 80.0);
+  EXPECT_EQ(z.area_meeting_standard, 40.0);  // columns 0, 1, 6, 7
+  EXPECT_EQ(z.sources[0].area_covered, 60.0);
+  EXPECT_EQ(z.sources[0].area_meeting_standard, 20.0);
+  EXPECT_EQ(z.sources[0].area_unique, 40.0);
+  EXPECT_EQ(z.sources[1].area_covered, 40.0);
+  EXPECT_EQ(z.sources[1].area_meeting_standard, 40.0);
+  EXPECT_EQ(z.sources[1].area_unique, 20.0);
+  EXPECT_EQ(z.cells_above_surface, 0u);  // A's depth -1 is within the margin
+  EXPECT_EQ(z.verdict[3 * 10 + 0], kMeetsStandard);
+  EXPECT_EQ(z.verdict[3 * 10 + 2], kBelowStandard);
+  EXPECT_EQ(z.verdict[3 * 10 + 4], kBelowStandard);
+  EXPECT_EQ(z.verdict[3 * 10 + 6], kMeetsStandard);
+  EXPECT_EQ(z.verdict[3 * 10 + 8], kNotCovered);
+  expectInvariants(z);
+
+  // From well below A to well above both: the covered areas never move, and the
+  // message invariants hold at every surface.
+  for (const double h : {-20.0, -3.0, -1.0, 0.0, 0.5, 1.0, 3.0, 20.0}) {
+    const AreaAssessment r = assess(area, {&a_src, &b_src}, h);
+    EXPECT_EQ(r.area_covered, 80.0) << "surface " << h;
+    EXPECT_EQ(r.sources[0].area_covered, 60.0) << "surface " << h;
+    EXPECT_EQ(r.sources[1].area_covered, 40.0) << "surface " << h;
+    EXPECT_EQ(r.sources[0].area_unique, 40.0) << "surface " << h;
+    EXPECT_EQ(r.sources[1].area_unique, 20.0) << "surface " << h;
+    expectInvariants(r);
+  }
+}
+
+TEST(CoverageAssessor, ADriedWinnerCanLowerTheUnionMeetingArea)
+{
+  // The one case where the drying rule lowers the union's area_meeting_standard:
+  // a cell with a dried source and a submerged one, where the dried one has the
+  // smaller or an equal uncertainty (a tie goes to the dried one). It supplies
+  // the verdict, judged at depth 0 (allowance
+  // a), and fails where the submerged source meets allowed(its depth). Under
+  // the old rule (depth >= 0 to cover and compete) the dried source did not
+  // compete and the cell met.
+  // a = 0.5, b = 0.1. A: elevation +0.5, uncertainty 0.55. B: elevation -10,
+  // uncertainty 0.6.
+  const RegisteredArea area = makeArea(square10(), standard(0.5, 0.1));
+  const auto a_src = uniformSource(0.5f, 0.55f);
+  const auto b_src = uniformSource(-10.0f, 0.6f);
+
+  // High water, surface 3: A at depth 2.5, allowed 0.559 >= 0.55, meets and wins.
+  const AreaAssessment high = assess(area, {&a_src, &b_src}, 3.0);
+  EXPECT_EQ(high.area_covered, 100.0);
+  EXPECT_EQ(high.area_meeting_standard, 100.0);
+  EXPECT_EQ(high.sources[0].area_meeting_standard, 100.0);
+  EXPECT_EQ(high.sources[1].area_meeting_standard, 100.0);
+  expectInvariants(high);
+
+  // Low water, surface -1: A dries (depth -1.5, counted above the surface), is
+  // judged at 0 and fails; it still wins, so the union fails everywhere while B
+  // alone meets everywhere (depth 9, allowed 1.03). Coverage does not move.
+  const AreaAssessment low = assess(area, {&a_src, &b_src}, -1.0);
+  EXPECT_EQ(low.area_covered, 100.0);
+  EXPECT_EQ(low.area_meeting_standard, 0.0);
+  EXPECT_EQ(low.sources[0].area_covered, 100.0);
+  EXPECT_EQ(low.sources[0].area_meeting_standard, 0.0);
+  EXPECT_EQ(low.sources[1].area_meeting_standard, 100.0);
+  EXPECT_EQ(low.cells_above_surface, 100u);
+  EXPECT_EQ(low.verdict[5 * 10 + 5], kBelowStandard);
+  expectInvariants(low);
+
+  // Either source order gives the same verdict.
+  const AreaAssessment swapped = assess(area, {&b_src, &a_src}, -1.0);
+  EXPECT_EQ(swapped.area_meeting_standard, 0.0);
+  EXPECT_EQ(swapped.sources[0].area_meeting_standard, 100.0);
 }
 
 TEST(CoverageAssessor, NoSourcesAndEmptySourcesScoreZero)

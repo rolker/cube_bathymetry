@@ -77,6 +77,243 @@ distance from its map origin and `R` the earth radius: about 8 cm at 1 km, 0.3 m
 2 km and 2 m at 5 km. Fine near the first fix, wrong at long range; a consumer that
 needs better must bound `d` or model the surface.
 
+## The `grid` window (`cube_bathymetry_node`)
+
+`grid` is not the whole sheet. It is a window of resident tiles around a centre,
+projected into `map_frame` at publish time (`publishCaGrid`). The message's extent
+is the bounding box of the finite cells of the selected tiles (`geoGridsToGridMap`),
+so an empty area costs nothing and a surveyed one costs its cells (`elevation` and
+`uncertainty`, 4 bytes each per cell).
+
+| Parameter | Type / default | When read | What it does |
+|---|---|---|---|
+| `ca_window_radius_m` | double, **`200.0`** | configure | Tiles whose centre is within this of the window centre, plus one tile span of margin, are projected (ADR-0001). |
+| `base_link_frame` | string, **`base_link`** | configure | The vessel frame the window is centred on (`earth <- base_link_frame`), unless `window_frame` is set. |
+| `window_frame` | string, **empty** | configure | When set, the window is centred on this frame instead (same lookup and fallbacks: the last known centre through a TF gap, the full resident set before the first fix). A set frame that never resolves (a typo, or its broadcaster not running) keeps publishing the full resident set, with an ERROR every 5 s that says so. A **static** frame gives a **fixed** window: one node fusing several vessels' soundings (the four-boat demo) publishes the whole area from a frame at its centre, with `ca_window_radius_m` covering it, instead of following one hull. Empty keeps the vessel-centred window. |
+| `grid_publish_interval` | double seconds, **`5.0`** (was a constant) | configure; a non-finite, non-positive, sub-millisecond or huge value falls back to the default with a WARN, and `ros2 param get` shows the value in use | Least time, in message stamps, between two `grid` publishes. The publish is driven by the soundings stream, not a timer: the first cloud folded in whose stamp is more than the interval after the last publish's stamp publishes. So `grid` publishes at a cadence, in message stamps, of the interval plus at most one ping period (0.5 s plus 0.05 s at 20 Hz pings for the demo), **only while** clouds keep arriving (no cloud, no publish: the last window stays the latest), each due publish succeeds (one skipped for a TF miss still advances the stamp, so the next comes an interval later) and stamps increase (a cloud stamped in the future, or a jump backward, stops publishing until stamps pass the last publish's again). |
+
+The coherence WARN on `max_resident_tiles` applies to the window around either
+centre: the budget must cover the tiles of radius plus one span, or a window tile
+can be evicted (only with a `draft_dir`; without one tiles stay resident). Covering the
+window is not enough on its own for a fixed window: eviction ranks tiles by activity across
+the whole sheet, so boats surveying outside the window can still push the window's own
+quieter tiles out of RAM.
+
+**Do not set `window_frame` on a node whose `grid` feeds collision avoidance for one
+hull.** The window then stays on that frame while the hull leaves it, and nothing warns:
+a valid frame is a valid setting. `configure` logs the centre in use
+(`grid window: 200 m around base_link (base_link_frame: follows the vessel), ...`);
+check that line in a vessel's launch log.
+
+## Soundings ingest (`cube_bathymetry_node`)
+
+| Parameter | Type / default | When read | What it does |
+|---|---|---|---|
+| `soundings_queue_depth` | int, **`100`** (was SensorDataQoS's 5) | configure; `read_only`; outside `[1, 10000]` falls back to the default with a WARN | Depth of the `soundings` subscription queue (`KEEP_LAST`, **best effort**). Clouds that arrive while the node's executor is busy wait here; once it is full the oldest is overwritten, silently. 100 is 2 to 5 s of one 20 to 50 Hz sonar. The four-boat demo (~35 clouds/s into one node) sets 200, about 5.7 s. |
+| `ingest_report_interval` | double seconds, **`30.0`** | configure; falls back like the other intervals | Cadence of the drop/lag report below (a wall timer, while `active`). |
+
+The subscription stays best effort on purpose: `detections_to_pointcloud` publishes best
+effort (`SensorDataQoS`), and a reliable reader does not match a best-effort writer at all.
+
+**A cloud older than the transform history is dropped, not misplaced.** Each cloud is
+placed with `earth <- frame` at its own stamp; when that lookup extrapolates, the node
+uses the latest transform instead (a pose source slower than the sonar, #36). That
+fallback is kept only for a stamp **newer** than the latest transform. A cloud stamped
+**before the oldest sample** that any dynamic transform in its chain still holds has no
+pose: tf2 keeps each transform for the buffer's length (tf2's default, 10 s) behind that
+transform's own newest sample, so with transforms at different rates a cloud can be
+outside one transform's history while still inside another's. The node decides per
+transform (tf2 reports which side the stamp missed), not from the age against the latest
+common time. A pose sample that the tf listener adds while a cloud is being decided
+(the stamp was newer than the pose a moment ago and is inside the history now) is not
+mistaken for an old cloud: the lookup at the stamp is tried once more and used if it
+succeeds. Such a cloud waited too long (a deep queue behind a long stall), or predates
+the first pose received at start-up (tf2 cannot tell the two apart; neither has a pose).
+**Clock skew** gives the same result: if the sonar host's clock runs behind the pose
+host's by more than the buffer's length, every cloud is stamped before the pose history
+and every cloud is dropped, where the old fallback placed them with the latest pose. A
+steady WARN with a constant "s before the latest transform" points at time sync.
+The latest pose would put it where the vessel is now, with today's heading and attitude,
+and those soundings would stay in the sheet, the draft store and `grid` until a reset, so
+it is **dropped and counted**: a WARN, throttled to one per 5 s, names how far behind the
+latest transform the cloud was, the buffer's length and the number dropped since the node
+started. At start-up this drops only the clouds stamped before the pose source's first
+sample. A chain of static transforms never extrapolates, so it is never dropped; a static
+sensor mount under a dynamic vessel pose is decided by the vessel pose.
+
+Every `ingest_report_interval` the node logs one `Soundings ingest over ...` line (WARN when
+clouds were missing by publisher sequence, dropped by the node, or estimated missing from stamp
+gaps on a source without sequence numbers; INFO otherwise, also when the executor stalled
+and nothing was lost: stalls are counted in the line). No
+line is printed for a window in which no cloud arrived and only the periodic timers ran
+(`save`, `catalog`, `refresh_drain`, `disk_serve`), or the tail of a grid job on the publish
+worker (`worker_wait`, `ca_build_send`, `tiles_build_send`, which can finish just after the
+window's last cloud): an idle node is silent, and the line comes back with the first cloud.
+
+- **missing by publisher seq**: exact. The clouds a publisher numbered that this subscription
+  never took, lost on the wire or overwritten in the queue. It needs an rmw that fills
+  `publication_sequence_number` (Fast DDS does; otherwise `n/a`), and it cannot see clouds
+  published before the first one taken. A publisher numbers every cloud it sends, whatever its
+  `frame_id`, so when one publisher carries several sources (a bag replay publishes every boat
+  through one publisher) a gap is counted under the source of the cloud that revealed it.
+- **dropped by the node**: exact. Whole clouds the node took (so they count as received, not
+  missing) and then dropped: older than the transform history (the guard above), no
+  transform `earth <- frame` at all, or unreadable (a missing field). Per source, by reason,
+  and the line is a WARN. Not counted: soundings dropped one by one inside a cloud that is
+  otherwise ingested (non-finite position or uncertainty; their own throttled WARN gives the
+  count), and clouds that arrive while the node is not `active` (not recorded at all).
+- **est. missing by stamp gaps**: a heuristic. Header-stamp intervals longer than 1.8 times
+  the upper quartile of the source's recent intervals, and the clouds they imply at the mean
+  time per cloud, at least one per gap (the mean leaves out intervals over 1.8 times the upper
+  quartile, such as a pause taken in before the period was known). A sonar that paused, or the
+  gap between two survey lines, looks the same, so for a source with sequence numbers (exact)
+  it is printed but does not make the line a WARN.
+  What it can tell: a hole in a steady cadence, including a multi-ping or dual-swath sonar's
+  short, long, short, long pattern (the long interval is the reference, so a whole lost pair
+  shows, a single lost cloud of a pair does not). When half or more of the last 16 intervals
+  are gaps, the source has a new cadence (a slower ping rate after a range or mode change, or a
+  multi-ping pattern that started later): the period is re-learned (`period re-learned` on the
+  source) after at most 8 false gaps, once. A regular pattern whose long interval comes less
+  often is never re-learned: fewer than one of every three intervals (three short and one long,
+  or rarer), or, when the pattern starts after another cadence was learned, fewer than one of
+  every two (two short and one long, or rarer). Each long interval is then a gap (they stay
+  under 8 of the last 16, and a gap is not taken as a period sample, so the upper quartile
+  never reaches them), and a source WITHOUT sequence numbers WARNs every window. The boats'
+  sonars number their clouds (Fast DDS), so there it only prints. What it cannot tell: a lost cloud from one never
+  produced; a quarter or more of the clouds lost at random, which is under-counted (the gaps
+  reach 8 of 16 by chance and are re-learned as the cadence: simulated at 10 Hz, 30 % loss is
+  estimated at about half the clouds lost and 40 % at about a quarter, though the line still
+  WARNs nearly every window without sequence numbers); a single lost cloud when the stamps
+  jitter (its interval is 2 periods against a cut of 1.8: simulated at 10 Hz, one lost cloud is
+  always seen at a jitter of 0.05 of the period, about 4 times in 5 at 0.1 and under half the
+  time at 0.2; two or more lost together are seen); and,
+  for about 48 intervals after the ping rate speeds up, a hole shorter than 1.8 old periods.
+  Only sequence numbers count those.
+- **queue wait**: from middleware receipt to the callback, which is the backlog in time;
+  `~N of depth D queued` is the worst wait times the arrival rate.
+- **callback busy**, and the **longest gap between callbacks** (a stalled executor, or simply
+  no traffic: read it with the message count) with the number of **executor stalls**: gaps over
+  0.5 s whose ending cloud had waited in the queue for more than half the gap, or for more than
+  0.5 s itself (a stall that overflowed the queue leaves only the newest clouds), so the
+  executor, not the traffic, made the gap. A sonar slower than 2 Hz or a paused one is not a stall.
+- what the rmw gives decides what can be measured. Fast DDS and `rmw_zenoh` give the time the
+  middleware received the cloud, on the system clock, and a publication sequence number: queue
+  wait, stalls and exact loss are all measured (the boats run Fast DDS). Cyclone DDS gives the
+  time the node took the cloud instead, and no sequence number: the queue wait reads about 0,
+  no stall is detected, and `missing by publisher seq` is `n/a`, which leaves the stamp
+  heuristic. Were an rmw to give no time at all (0), every gap over 0.5 s would count as a
+  stall.
+- per source (`frame_id`): count, sequence and stamp gaps, the period (mean time per cloud),
+  the longest interval, the clouds dropped by reason (when any), and the age
+  (`now - header.stamp`, node clock). The age compares this host's clock with the sonar
+  host's: a steady age that does not follow the queue wait is the offset between the two
+  clocks (time sync), not backlog. No offset between hosts enters the queue wait or the
+  callback gaps: the wait is on this host's system clock (the rmw's receive time is). A step
+  back of that clock between receipt and callback reads as no wait; a step forward there adds
+  the step to that cloud's wait, so for that window the queue wait max and `~N of depth` read
+  the step, and when that callback gap is over 0.5 s (a sonar at 2 Hz or slower, or the first
+  cloud after a pause) it counts as one executor stall. The callback gaps and the
+  report window are on this host's steady clock, which a clock step does not move.
+- after `||`, the publish side, each phase with its count, mean and maximum. On the soundings
+  (executor) thread: `publish` (the whole cycle the thread was held for), within it
+  `snapshot` (copying the window's and the changed tiles' values out of the sheet, which
+  runs CUBE's deferred median-queue flush) and `coverage_push` (the quantized
+  `~/coverage_tiles` push), and `handoff` (passing the cycle's `grid` and `~/tiles` parts to
+  the worker, one sum per cycle); `evict`; and the
+  `save`, `catalog`, `refresh_drain` and `disk_serve` timers. On the publish worker (or
+  inline, with `publish_thread` false): `ca_build_send` (project, fill, convert and send
+  `grid`) and `tiles_build_send` (the `~/tiles` GridMaps). With the worker only:
+  `worker_wait` (from the cycle's first hand-off to the start of the job that carries it;
+  inline there is no hand-off and it is not recorded).
+  Counters: `grid_jobs_merged` (a cycle folded into one still waiting; a cycle's `~/tiles`
+  part joining its own `grid` part is not counted, but the next cycle's `grid` part joining
+  a waiting `~/tiles`-only part is, so a merge does not by itself mean a `grid` was
+  superseded) and
+  `grid_jobs_dropped` (a waiting cycle dropped by a reset).
+  `callback busy` includes `publish` and `evict`, which run at the end of the soundings
+  callback; with the worker the worker's phases do not add to it, inline they are part of
+  `publish`.
+
+### The grid publish worker (`publish_thread`)
+
+| Parameter | Type / default | When read | What it does |
+|---|---|---|---|
+| `publish_thread` | bool, **`true`** | configure; `read_only` | Build and send the `grid` and `~/tiles` GridMaps on a worker thread instead of on the soundings thread. `false` is the old single-threaded path, with the same messages. The default is on, as the field machines run it, so every deployment that does not set it gets the thread. |
+
+A publish cycle is split in two. On the soundings thread, where everything that reads or
+changes the sheet runs: the window selection, one **snapshot** per tile (the finite cells of
+`GeoGrid::values()`, taken once per tile even when it is both in the window and changed),
+and the quantized coverage push with its tracker and catalog bookkeeping. On the worker:
+projecting the snapshots into the `map` frame, filling the GridMap, converting and sending
+it. The cycle hands its `grid` over as soon as the window is snapshotted, before the coverage
+push, and its `~/tiles` after the push, so the collision-avoidance window does not wait for
+the push; inline, `grid` is sent at that point too, as before the worker. An error in the
+push that ends the spin is the exception: `spinUntilStopped` stops the worker on its way
+out, so a `grid` part still waiting behind an earlier job is dropped, where inline it was
+already sent. The `~/tiles` part waits behind the `grid` part or joins it while it waits,
+so as long as no newer cycle merges into a waiting job, the messages on each topic and
+their order are those of the inline path. When one does (below), the older `grid` is
+superseded and never sent, and a tile changed in both cycles is sent once, in its newest
+state.
+The worker reads only the snapshots it was handed, which nothing else changes, so it
+needs no lock on the sheet; every ROS callback stays in the node's one default callback
+group on the `SingleThreadedExecutor`. At most one cycle waits for the worker: a newer one
+replaces its `grid` and adds its tiles (newest per tile), so the worker never falls behind
+and no tile's latest state is lost.
+
+What runs on which thread:
+
+| Thread | Runs | Publishes |
+|---|---|---|
+| executor (soundings) | every ROS callback: the soundings callback and CUBE's ingest, the window selection, the snapshots, the quantized coverage push with the tracker and catalog bookkeeping, eviction, the timers, the services, the lifecycle transitions | `~/coverage_tiles` and `~/coverage_catalog`; `grid` and `~/tiles` too with `publish_thread` false |
+| publish worker (`publish_thread` true) | the GridMap projection, fill, conversion and send, from the job's snapshots only | `grid` and `~/tiles`, and nothing else publishes them |
+| tf listener | `/tf` and `/tf_static` into the tf buffer (as before) | nothing |
+
+The worker writes only the job it was handed, the publish phase timings (under their mutex)
+and two log throttles (atomics). It never reads the sheet, the tracker, the catalog, the tf
+buffer or the ingest statistics. At most two jobs are alive at once, the running and the
+waiting one, each about 12 bytes per finite cell (about 10 MB at demo size).
+
+What it does not fix: in the four-boat demo ingest still stalled and soundings were lost at
+large grids (30,916 soundings once a publish cycle took about 0.5 s), because the snapshot
+(about 280 ms there) and the coverage push (about 240 ms) stay on the soundings thread. The
+thread takes the GridMap build and send off that thread, nothing more.
+
+The worker and the lifecycle (each case has a test that holds a job running and a second
+waiting across it, `PublishInFlight` in `test_grid_window`):
+
+- **deactivate** drains the worker: the running job and the waiting one are built and sent
+  before the transition returns, while the publishers are still active, so the last cycle's
+  `~/tiles` are not lost. It waits for at most those two jobs (no new one can be submitted:
+  the transition runs on the executor, which is the only thread that submits). Nothing is
+  published after it.
+- **`~/reset`** waits for the running job and drops the waiting one (it was built from the
+  sheet being replaced, counted as `grid_jobs_dropped`): no grid of the old session goes out
+  after the reset returns.
+- **cleanup**, **shutdown** (from any state, also from ACTIVE, which does not pass through
+  deactivate) and the **destructor** stop the worker: the running job is waited for, the
+  waiting one dropped, the thread joined, before the publishers are released.
+- **SIGINT/SIGTERM** (a terminal Ctrl-C, `ros2 launch` stopping) makes no transition:
+  `spinUntilStopped` stops the worker as soon as the executor has returned, before the final
+  tile flush. A job already running when the signal shut the context down may still send on
+  it, which rclcpp ignores.
+- A **configure that fails** after creating the worker leaves an idle thread that nothing can
+  feed (jobs are submitted only while ACTIVE) until the next configure replaces it, a
+  shutdown or the destructor.
+
+An error while building or sending is caught on the worker and logged as an ERROR at most
+every 5 s; the "Published CA grid" INFO comes at most every 10 s. Both throttles are on the
+steady clock, not the node clock, so under `use_sim_time` they follow wall time.
+
+Measured on a demo-sized window (`test_publish_worker`, `PublishSplit.StepTimings` with
+`CUBE_PUBLISH_BENCH_CELLS=500000 CUBE_PUBLISH_BENCH_CELL=2`: 4 tiles, 836 k finite cells,
+a 5.3 MB message): the snapshot holds the soundings thread for about 75 ms once the median
+queues are flushed (200 ms on the first cycle after a large batch), and the quantized push
+reads about 18 ms per changed tile; the worker spends about 37 ms projecting and 7 ms
+converting and serialising, plus the send. The snapshot is CUBE's own extraction and stays on
+the soundings thread; the worker removes the rest, and the de-duplicated snapshot removes the
+second `values()` the old path took for every changed tile.
+
 ## Starting a fresh sheet without restarting
 
 A running node can start a new live session in two ways, and
@@ -139,8 +376,8 @@ starts a new sheet and tile catalog and clears the evicted-tile markers, the dis
 queue, the refresh tracker, the saving ledger and the publish cursor. Publishers,
 subscriptions, timers and parameters are not touched. The prime is a whole-store disk read
 that **blocks the node's executor while it runs**, with the node active (a `configure` does
-not): pings that arrive meanwhile are dropped once five are queued (the subscription is
-best-effort, depth 5). That is one reason not to reset underway. Two more: a reset while
+not): pings that arrive meanwhile are dropped once `soundings_queue_depth` are queued (the
+subscription is best-effort, default depth 100). That is one reason not to reset underway. Two more: a reset while
 the node is `active` makes the next collision-avoidance `grid` window hold only the new
 session's cells, and unknown cells in the window are `NaN`, which the costmap treats as
 lethal (`unsurveyed_is_lethal`) around the vessel; and the **peak RAM** is the old sheet, plus
@@ -169,7 +406,10 @@ it refuses when the map frame has moved: that state needs the lifecycle walk, wh
 the georeference again, and the script falls back to the walk for that consumer. An inactive node
 publishes the emptied result when it is next activated, which the script does right after
 the reset. A node whose areas are not yet projected publishes nothing at reset time; until its
-first tick that can assess, the old messages stay latched.
+first tick that can assess, the old messages stay latched. A grid stamped before the reset
+(one the CUBE published before its own reset, still queued for the assessor) is ignored
+until the source sends one stamped after it, so the assessor must be reset **after** the
+CUBE nodes; see `coverage_assessment/README.md`, *Starting a fresh assessment between runs*.
 
 ### The script
 
