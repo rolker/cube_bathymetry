@@ -1221,3 +1221,13 @@ Part 4. The small fix pass the owner chose at the previous checkpoint is done (l
 **Decision**: merge
 
 Part 4, pull request #193. CI's Jazzy job passed on the pushed head `25e2a04` (56 and 15 test programs; test_coverage_assessment_node passed, including the sim-clock set-back test): the first Jazzy compile of this part. No PR-mode review round was run; the last fix pass had no review, and the owner was told so. Asked: "Merge it?" Owner's answer: "Merge now (Recommended)".
+
+## Merge (report-only)
+**Status**: complete
+**When**: 2026-12-01 23:20 -05:00
+**By**: merge_pr.sh (Claude Code Agent)
+
+**PR**: #193 at `25e2a04`
+**Mode**: enforce
+**Scope**: package
+**Conditions**: latest Integrated Review entry is at `4a7e336`, not the PR head `25e2a04` (stale review: touches `README.md`, which is not a merge-time document file)
