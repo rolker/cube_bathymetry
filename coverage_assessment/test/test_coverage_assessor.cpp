@@ -626,6 +626,47 @@ TEST(CoverageAssessor, MixedDriedAndSubmergedCellsKeepTheInvariantsAtEveryTide)
   }
 }
 
+TEST(CoverageAssessor, ADriedWinnerCanLowerTheUnionMeetingArea)
+{
+  // The one case where the drying rule lowers the union's area_meeting_standard:
+  // a cell with a dried source and a submerged one, where the dried one has the
+  // smaller uncertainty. It supplies the verdict, judged at depth 0 (allowance
+  // a), and fails where the submerged source meets allowed(its depth). Under
+  // the old rule (depth >= 0 to cover and compete) the dried source did not
+  // compete and the cell met.
+  // a = 0.5, b = 0.1. A: elevation +0.5, uncertainty 0.55. B: elevation -10,
+  // uncertainty 0.6.
+  const RegisteredArea area = makeArea(square10(), standard(0.5, 0.1));
+  const auto a_src = uniformSource(0.5f, 0.55f);
+  const auto b_src = uniformSource(-10.0f, 0.6f);
+
+  // High water, surface 3: A at depth 2.5, allowed 0.559 >= 0.55, meets and wins.
+  const AreaAssessment high = assess(area, {&a_src, &b_src}, 3.0);
+  EXPECT_EQ(high.area_covered, 100.0);
+  EXPECT_EQ(high.area_meeting_standard, 100.0);
+  EXPECT_EQ(high.sources[0].area_meeting_standard, 100.0);
+  EXPECT_EQ(high.sources[1].area_meeting_standard, 100.0);
+  expectInvariants(high);
+
+  // Low water, surface -1: A dries (depth -1.5, counted above the surface), is
+  // judged at 0 and fails; it still wins, so the union fails everywhere while B
+  // alone meets everywhere (depth 9, allowed 1.03). Coverage does not move.
+  const AreaAssessment low = assess(area, {&a_src, &b_src}, -1.0);
+  EXPECT_EQ(low.area_covered, 100.0);
+  EXPECT_EQ(low.area_meeting_standard, 0.0);
+  EXPECT_EQ(low.sources[0].area_covered, 100.0);
+  EXPECT_EQ(low.sources[0].area_meeting_standard, 0.0);
+  EXPECT_EQ(low.sources[1].area_meeting_standard, 100.0);
+  EXPECT_EQ(low.cells_above_surface, 100u);
+  EXPECT_EQ(low.verdict[5 * 10 + 5], kBelowStandard);
+  expectInvariants(low);
+
+  // Either source order gives the same verdict.
+  const AreaAssessment swapped = assess(area, {&b_src, &a_src}, -1.0);
+  EXPECT_EQ(swapped.area_meeting_standard, 0.0);
+  EXPECT_EQ(swapped.sources[0].area_meeting_standard, 100.0);
+}
+
 TEST(CoverageAssessor, NoSourcesAndEmptySourcesScoreZero)
 {
   const RegisteredArea area = makeArea(square10(), standard(0.5, 0.0));
