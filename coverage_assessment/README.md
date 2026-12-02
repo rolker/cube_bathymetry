@@ -132,7 +132,8 @@ brought the previous run's coverage straight back: in the demo run of 2026-10-23
 node held 0 cells just after the reset and 367507 ten seconds later (373602 before it),
 while the CUBE's grids after its reset held 2 fresh tiles. So the reset records the time
 on the node clock, and each source ignores a grid whose `header.stamp` is not later than
-that until the first grid of that source stamped after it, which clears the gate (a grid
+that until the first grid of that source stamped after it that converts, which clears the
+gate (a malformed grid, whatever its stamp, is rejected and leaves the gate armed; a grid
 stamped exactly at the reset counts as an old one: under `use_sim_time` a paused or coarse
 `/clock` can give the CUBE's last old grid the very tick of the reset; a fresh grid stamped
 exactly at the reset is ignored too, and so is every grid of the source until a soundings
@@ -441,7 +442,8 @@ across it) ignored, a sim clock set back after the reset (a grid of the old time
 still ignored, one of the new timeline clearing the gate), a scorer-only
 reset ignoring an unchanged sheet until a fresh grid restarts the score, one source's fresh
 grid leaving another's gate armed, a future stamp clearing the gate at once, a zero
-stamp leaving it armed, a negative stamp rejected by the conversion, not the gate, and
+stamp leaving it armed, a negative stamp rejected by the conversion, not the gate, a
+fresh grid that fails the conversion leaving the gate armed and its stamp unrecorded, and
 the grids that latched `max_held_cells` not latching it again after the reset), the map frame moving after the capture, the retry of a silent
 unplaced source, the startup wait for `earth`, area arrival ordering and queue overflow, unset standards, `max_areas`, injected callback
 exceptions, incompatible QoS, the configure refusals and the read-only parameters. The
