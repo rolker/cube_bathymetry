@@ -2917,9 +2917,11 @@ TEST_F(NodeTest, GridsFromBeforeTheResetDoNotLatchTheHeldLimitAgain)
 
   const auto [ok, message] = h.callReset();
   ASSERT_TRUE(ok) << message;
-  // The old session's grids keep arriving after the reset; none is folded in.
+  // The old session's grids keep arriving after the reset, all three that latched the
+  // limit (more than the two-block budget); none is folded in.
   ASSERT_TRUE(h.spinUntil(
       [&]() {return h.node_->stats().grids_before_reset >= 6u;}, 10.0, [&]() {
+        h.publishGrid("A", stamped(near, old_stamp));
         h.publishGrid("A", stamped(second, old_stamp));
         h.publishGrid("A", stamped(third, old_stamp));
       }));
