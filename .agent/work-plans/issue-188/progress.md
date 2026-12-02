@@ -1166,3 +1166,13 @@ Cross-model: gemini and codex both complete. Not adopted: codex 1 (an old grid s
 - [ ] (suggestion) The latch test resends only `second` and `third` after the reset, which fit the two-block budget, so it shows the stale grids dropped but not a stale backlog able to latch again. Resend all three — `coverage_assessment/test/test_coverage_assessment_node.cpp:2879`
 - [ ] (suggestion) plan.md still describes `>=` and clearing on any grid after a set back; update it to the implemented rules — `.agent/work-plans/issue-188/plan.md`
 - [ ] (suggestion) `sheetStampNs` is documented as "steady-clock ns" but carries the soundings header stamp, which the gate relies on being on the scorer's clock; correct it and point at the gate (outside this diff) — `cube_bathymetry/src/cube_bathymetry_node.hpp:1594`
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-01 22:25 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: publish
+**Decision**: address
+
+Part 4. Round 2 of part 4's pre-push review approved the branch (0 must-fix, 9 suggestions). Asked how to publish; owner's answer: "Small fix pass, then push (Recommended)": suggestions 1 to 4 and 6 to 9 are fixed (4 is the one code change: clear the gate and record the stamp only after the grid converts), then the branch is pushed and the pull request opened with CI as the check and NO further review round. Suggestion 5 and the three items proposed by the fix pass go to #189; owner's answer: "Post to #189 (Recommended)" (posted).
