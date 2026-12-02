@@ -865,8 +865,10 @@ private:
   /// water_surface_max_age check of the tide transform). A fresh grid can be dropped
   /// too: the first one or two after the CUBE reset can carry soundings stamped
   /// before this reset (the CUBE's soundings queue, its reset ran first); that costs
-  /// nothing, because the CUBE sends every resident tile of its window again on every
-  /// cycle (prepareCaGrid), so the next grid brings the same cells with a newer stamp.
+  /// nearly nothing, because the CUBE sends every resident tile of its window again on
+  /// every cycle (prepareCaGrid), so the next grid brings the same cells with a newer
+  /// stamp. Only a tile that leaves the window (ca_window_radius_m) before the first
+  /// accepted grid is not sent again.
   ///
   /// "No later than": a grid stamped exactly at the reset is an old one too (under
   /// use_sim_time a paused or coarse /clock can give the CUBE's last old grid the

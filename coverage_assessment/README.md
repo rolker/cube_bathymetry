@@ -148,8 +148,10 @@ than this node's reset **provided the CUBE was reset first** (the order the demo
 host's system clock, or the same `/clock` under `use_sim_time`; the tide-age check
 `water_surface_max_age` already relies on that). The first fresh grid or two can be ignored
 too, when it carries soundings stamped before this reset (the CUBE's soundings queue); that
-costs nothing, because the CUBE sends every resident tile of its window again on every
-cycle. The ignored grids are counted (`from before a reset ignored` in the 10 s status
+costs nearly nothing, because the CUBE sends every resident tile of its window again on
+every cycle, so the next grid brings the same cells. Only a tile that leaves the CUBE's
+window (`ca_window_radius_m` around the boat) before the first accepted grid is not sent
+again, and its cells are missing from the score. The ignored grids are counted (`from before a reset ignored` in the 10 s status
 line, cumulative like the other counters), logged per source (INFO; a WARN when a grid is
 stamped more than 60 s before the reset: a source on another clock, whose grids would be
 ignored until one is stamped after the reset, or a source on the right clock whose sheet
