@@ -285,10 +285,11 @@ private:
     /// paused or coarse /clock can give it the very tick of the reset). One
     /// publisher's samples arrive in the order they were written, so nothing built
     /// before the reset can follow that grid, and from there every grid is judged as
-    /// before the reset. Also cleared when the node clock reads earlier than the gate
+    /// before the reset. Also cleared, while the node clock reads earlier than the gate
     /// (it was set back, a simulation restarted: no stamp on the new timeline can be
-    /// compared with it), and by a configure, which builds a new SourceState. See
-    /// onGrid and resetSession.
+    /// compared with it), by a grid stamped no later than that clock (one stamped
+    /// after it is from the old timeline and stays ignored), and by a configure,
+    /// which builds a new SourceState. See onGrid and resetSession.
     int64_t reset_gate_ns = 0;
     /// Grids ignored by the current gate, for the line logged when it clears.
     uint64_t ignored_by_gate = 0;
@@ -881,19 +882,27 @@ private:
       return false;
     }
     const int64_t now_ns = get_clock()->now().nanoseconds();
-    if (now_ns < source.reset_gate_ns) {
+    // The node clock reads earlier than the reset: it was set back (a simulation
+    // restarted). A grid of the new timeline is stamped no later than the node clock
+    // now and clears the gate, since no stamp on it can be compared with the reset.
+    // One stamped after the clock is from the old timeline (a grid still queued when
+    // the clock moved back) and is ignored like any grid from before the reset.
+    const bool set_back = now_ns < source.reset_gate_ns;
+    if (set_back && stamp_ns <= now_ns) {
       RCLCPP_WARN(get_logger(),
-        "Source '%s' (%s): the node clock (%.3f s) reads earlier than the reset (%.3f s): it was "
-        "set back (a simulation restarted?), so the grid stamps cannot be compared with the reset "
-        "any more and this source's grids are used from here on, whatever their stamp. %lu "
-        "grid(s) from before the reset were ignored.", source.name.c_str(), source.topic.c_str(),
+        "Source '%s' (%s): the node clock (%.3f s) reads earlier than the reset (%.3f s) and this "
+        "grid is stamped (%.3f s) no later than the clock: the clock was set back (a simulation "
+        "restarted?), so the grid stamps cannot be compared with the reset any more and this "
+        "source's grids are used from here on, whatever their stamp. %lu grid(s) from before the "
+        "reset were ignored.", source.name.c_str(), source.topic.c_str(),
         static_cast<double>(now_ns) * 1.0e-9,
         static_cast<double>(source.reset_gate_ns) * 1.0e-9,
+        static_cast<double>(stamp_ns) * 1.0e-9,
         static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
       clearResetGate(source);
       return false;
     }
-    if (stamp_ns > source.reset_gate_ns) {
+    if (!set_back && stamp_ns > source.reset_gate_ns) {
       RCLCPP_INFO(get_logger(),
         "Source '%s' (%s): first grid from after the reset; %lu grid(s) from before the reset "
         "ignored.", source.name.c_str(), source.topic.c_str(),
@@ -904,6 +913,16 @@ private:
     ++stats_.grids_before_reset;
     ++source.ignored_by_gate;
     if (mayWarn(&source.last_gate_log)) {
+      if (set_back) {
+        RCLCPP_INFO(get_logger(),
+          "Source '%s' (%s): ignoring a grid stamped %.3f s, after the node clock (%.3f s), "
+          "which reads earlier than the reset (%.3f s): a grid from before the clock was set "
+          "back (%lu so far).", source.name.c_str(), source.topic.c_str(),
+          static_cast<double>(stamp_ns) * 1.0e-9, static_cast<double>(now_ns) * 1.0e-9,
+          static_cast<double>(source.reset_gate_ns) * 1.0e-9,
+          static_cast<unsigned long>(source.ignored_by_gate));  // NOLINT(runtime/int)
+        return true;
+      }
       const double before_s = static_cast<double>(source.reset_gate_ns - stamp_ns) * 1.0e-9;
       // A few seconds is the queue the gate exists for. Much more is either a source
       // that had not changed for that long before the reset, or one whose stamps are

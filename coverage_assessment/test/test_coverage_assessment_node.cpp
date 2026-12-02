@@ -2459,6 +2459,62 @@ TEST_F(NodeTest, TheGateClearsWhenTheSimClockIsSetBack)
   EXPECT_GE(countLog("reads earlier than the reset"), 1u);
 }
 
+// A simulation restarted right after the reset: a grid of the old timeline is still
+// queued when the clock moves back. It is stamped after the set-back clock, so it
+// is from the old timeline and stays ignored; the set back alone does not clear the
+// gate. A grid of the new timeline (stamped no later than the clock) clears it.
+// Checked on the gate's counters and log, not on placement: on Rolling, tf2 empties
+// the static transform cache on a jump back.
+TEST_F(NodeTest, AnOldTimelineGridAfterTheSimClockIsSetBackIsStillIgnored)
+{
+  Harness::Options opt;
+  opt.sources = {"A"};
+  opt.use_sim_time = true;
+  Harness h(opt);
+  auto clock_pub = h.io_->create_publisher<rosgraph_msgs::msg::Clock>("/clock", 10);
+  auto set_clock = [&](double seconds) {
+      rosgraph_msgs::msg::Clock c;
+      c.clock = rclcpp::Time(static_cast<int64_t>(seconds * 1.0e9));
+      clock_pub->publish(c);
+    };
+  auto sim = [](double seconds) {
+      return rclcpp::Time(static_cast<int64_t>(seconds * 1.0e9), RCL_ROS_TIME);
+    };
+  h.publishCommonTf();
+  h.publishSourceFrame("a/map", 0.0, 0.0, 0.0);
+  ASSERT_EQ(h.node_->configure().id(), State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(h.node_->activate().id(), State::PRIMARY_STATE_ACTIVE);
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->now().seconds() >= 999.0;}, 10.0, [&]() {set_clock(1000.0);}));
+  const auto grid = makeGrid("a/map", {0, 0, 10, 4}, 1.0, flat(12.0f, 0.25f));
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->heldCellCount() > 0;}, 20.0,
+      [&]() {h.publishGrid("A", stamped(grid, sim(999.0)));}));
+
+  const auto [ok, message] = h.callReset();
+  ASSERT_TRUE(ok) << message;
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->now().seconds() < 100.0;}, 10.0, [&]() {set_clock(10.0);}));
+  // The old timeline's grids, stamped after the set-back clock and before the reset.
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return h.node_->stats().grids_before_reset >= 3u;}, 10.0,
+      [&]() {h.publishGrid("A", stamped(grid, sim(999.5)));}))
+    << "a grid of the old timeline cleared the gate after the clock was set back";
+  h.spinFor(0.5);
+  EXPECT_EQ(countLog("reads earlier than the reset"), 0u)
+    << "the gate cleared on a grid of the old timeline";
+  EXPECT_EQ(h.node_->heldCellCount(), 0u) << "a grid of the old timeline was folded in";
+
+  // The new timeline: stamped no later than the clock, it clears the gate.
+  const uint64_t ignored = h.node_->stats().grids_before_reset;
+  ASSERT_TRUE(h.spinUntil(
+      [&]() {return countLog("reads earlier than the reset") >= 1u;}, 10.0,
+      [&]() {h.publishGrid("A", stamped(grid, sim(10.0)));}));
+  h.spinFor(0.3);
+  EXPECT_EQ(h.node_->stats().grids_before_reset, ignored)
+    << "a grid of the new timeline was counted as one from before the reset";
+}
+
 // Under use_sim_time with /clock paused (or coarse) across the reset, the CUBE's last
 // old grid can carry the very tick the scorer resets on. An old session's grid is
 // stamped no later than the reset, so a grid stamped exactly at it is an old one: it

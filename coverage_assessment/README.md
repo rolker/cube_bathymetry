@@ -154,7 +154,12 @@ grid from after the reset; N grid(s) from before the reset ignored` when its gat
 grid with a zero stamp is never ignored (it says nothing about when it was built). The gate
 also clears, with a WARN, when the node clock reads earlier than the reset (it was set back:
 a simulation restarted), since no stamp on the new timeline can be compared with the old
-one; the opposite case, a clock set back *before* the reset, is not caught, and the reset
+one: it clears on the first grid stamped no later than that clock, while a grid stamped
+after it is from the old timeline (still queued when the clock moved back) and stays
+ignored. That cannot tell an old grid stamped before the set-back clock from a new one: a
+small step back of the system clock while old grids drain can still let one through. A
+new-timeline grid stamped ahead of this node's clock is ignored too, until one stamped no
+later than the clock arrives. The opposite case, a clock set back *before* the reset, is not caught, and the reset
 logs a WARN when a source's latest grid is stamped after the reset (its stamps are ahead of
 this node's clock and an old grid may pass). A reset while inactive arms the gate too (the
 grid subscriptions are not lifecycle managed, so grids are folded in while inactive). A
@@ -422,7 +427,8 @@ the held-limit latch, the cumulative counters, the refusals for a moved map fram
 the first georeference and when unconfigured; grids queued from before the reset ignored
 and the first fresh one used, zero and unreset stamps never judged, the gate while
 inactive and across a reconfigure, a grid stamped exactly at the reset (sim clock held
-across it) ignored, a sim clock set back after the reset, a scorer-only
+across it) ignored, a sim clock set back after the reset (a grid of the old timeline
+still ignored, one of the new timeline clearing the gate), a scorer-only
 reset ignoring an unchanged sheet until a fresh grid restarts the score, one source's fresh
 grid leaving another's gate armed, a future stamp clearing the gate at once, and a zero
 stamp leaving it armed), the map frame moving after the capture, the retry of a silent
