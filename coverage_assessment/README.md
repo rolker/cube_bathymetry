@@ -278,6 +278,15 @@ represent a failed source, and zeros would read as "uncovered", so:
 That a source which has **sent no grid yet** scores zero is by design (decided
 2026-10-12): the message keeps its slot, and its zero is true, not a failure.
 
+**On Rolling, a simulated clock set back loses the static transforms.** Rolling's tf2
+empties its static transform cache when time jumps backward (Jazzy's keeps it), and
+`/tf_static` is latched, so it is not sent again. After a simulation restart under
+`use_sim_time` the node can therefore place no source's grid, and assesses nothing, until
+it is reconfigured (`cleanup` then `configure` and `activate`) or restarted; a WARN every
+10 s names the frame it cannot resolve. Simulation only: a real clock does not go back.
+Every tf2 listener on Rolling behaves this way, so the rest of a simulated system needs
+the same restart. Left as it is for the port (cube_bathymetry#189, item 19).
+
 ### Water surface
 
 `h_surface` is the geodetic altitude of the origin of `earth <- water_surface_frame`.
