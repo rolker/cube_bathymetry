@@ -1165,7 +1165,7 @@ Cross-model: gemini and codex both complete. Not adopted: codex 1 (an old grid s
 - [x] (suggestion) "a fresh grid stamped exactly at it is ignored, which costs one cycle": it costs until a sounding stamped after the reset changes the sheet; with /clock paused, every grid stamped at the reset tick is ignored until the clock moves. The README does not say this — `coverage_assessment/src/coverage_assessment_node.hpp:873`
 - [x] (suggestion) The latch test resends only `second` and `third` after the reset, which fit the two-block budget, so it shows the stale grids dropped but not a stale backlog able to latch again. Resend all three — `coverage_assessment/test/test_coverage_assessment_node.cpp:2879`
 - [ ] (suggestion) plan.md still describes `>=` and clearing on any grid after a set back; update it to the implemented rules — `.agent/work-plans/issue-188/plan.md`
-- [ ] (suggestion) `sheetStampNs` is documented as "steady-clock ns" but carries the soundings header stamp, which the gate relies on being on the scorer's clock; correct it and point at the gate (outside this diff) — `cube_bathymetry/src/cube_bathymetry_node.hpp:1594`
+- [x] (suggestion) `sheetStampNs` is documented as "steady-clock ns" but carries the soundings header stamp, which the gate relies on being on the scorer's clock; correct it and point at the gate (outside this diff) — `cube_bathymetry/src/cube_bathymetry_node.hpp:1594`
 
 ## Checkpoint
 **Status**: complete
